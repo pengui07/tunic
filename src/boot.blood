@@ -1,0 +1,73 @@
+namespace tunic.boot
+
+/// Convert a Unix-style loader path (`/EFI/BOOT/BOOTX64.EFI`) to the
+/// backslash form wanted in BCD `path` values and `efibootmgr --loader`.
+pub fn to_win_path(p: str) -> str {
+    p.replace("/", "\\")
+}
+
+/// The `Set-TunicBcdEntry` sequence (tunic.ps1:1121-1156) as data, in
+/// order. `esp_letter` is the bare drive letter (`Z`, not `Z:`).
+/// `old_loader` is the GUID recorded in `bcd.id` by a previous run
+/// ("" when there is none) — its delete step sits right after the
+/// first export, as in the original (ps1:1126-1131). The
+/// `bcd-grub.bak` export comes LAST (ps1:1155); the executor records
+/// the new GUID in `bcd.id` between the `/addfirst` and that export.
+/// The first export is unconditional here; ps1 skips it when the
+/// backup already exists.
+///
+/// `{loader}` is a placeholder: the executor substitutes it with the
+/// GUID that the `/copy` step prints.
+pub fn bcd_install_plan(state_dir: str, old_loader: str, esp_letter: str, loader_linux_path: str, description: str) -> Vec<tunic.Planned> {
+    let plan: Vec<tunic.Planned> = []
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/export", "${state_dir}\\bcd-before.bak"] })
+    if !old_loader.is_empty() {
+        plan.push(tunic.Planned { program: "bcdedit", args: ["/delete", old_loader.clone(), "/cleanup", "/f"] })
+    }
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/copy", "{bootmgr}", "/d", description.clone()] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/set", "{loader}", "device", "partition=${esp_letter}:"] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/set", "{loader}", "path", to_win_path(loader_linux_path)] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/set", "{loader}", "description", description.clone()] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/deletevalue", "{loader}", "locale"] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/deletevalue", "{loader}", "inherit"] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/deletevalue", "{loader}", "default"] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/deletevalue", "{loader}", "resumeobject"] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/deletevalue", "{loader}", "displayorder"] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/deletevalue", "{loader}", "toolsdisplayorder"] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/deletevalue", "{loader}", "timeout"] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/set", "{fwbootmgr}", "displayorder", "{loader}", "/addfirst"] })
+    plan.push(tunic.Planned { program: "bcdedit", args: ["/export", "${state_dir}\\bcd-grub.bak"] })
+    plan
+}
+
+/// Undo one BCD entry installed by `bcd_install_plan` (tunic.ps1:2131).
+pub fn bcd_uninstall_plan(guid: str) -> Vec<tunic.Planned> {
+    [
+        tunic.Planned { program: "bcdedit", args: ["/delete", guid.clone(), "/cleanup", "/f"] },
+    ]
+}
+
+/// Create a UEFI boot entry (tunic-swap.sh:643-648).
+pub fn efibootmgr_create_plan(disk: str, partnum: str, label: str, loader_linux_path: str) -> Vec<tunic.Planned> {
+    [
+        tunic.Planned { program: "efibootmgr", args: ["--create", "--disk", disk.clone(), "--part", partnum.clone(), "--label", label.clone(), "--loader", to_win_path(loader_linux_path)] },
+    ]
+}
+
+/// Boot `num` once, next reboot only (tunic-swap.sh:659).
+pub fn efibootmgr_bootnext_plan(num: str) -> Vec<tunic.Planned> {
+    [
+        tunic.Planned { program: "efibootmgr", args: ["--bootnext", num.clone()] },
+    ]
+}
+
+/// The first entry in `after` that `before` does not contain — the
+/// `comm -13` diff from tunic-swap.sh:650-655. `.None` if all present.
+pub fn new_entry_number(before: Vec<str>, after: Vec<str>) -> Option<str> {
+    for entry in after {
+        if !before.contains(entry) {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}

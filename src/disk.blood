@@ -1,0 +1,173 @@
+namespace tunic.disk
+
+pub const MIB: u64 = 1048576
+pub const GIB: u64 = 1073741824
+
+@derive(Copy)
+pub struct Part {
+    offset: u64,
+    size: u64,
+}
+
+/// Bytes from the end of the Windows partition to the next
+/// partition starting at or after that end, or to 1MiB before
+/// the end of the disk when there is no next partition (the
+/// reservation keeps the last MiB of the disk out of the gap,
+/// tunic.ps1:1288). Saturates at 0.
+pub fn gap_after(parts: Vec<Part>, win_offset: u64, win_size: u64, disk_size: u64) -> u64 {
+    let win_end = win_offset + win_size
+    let next_start = disk_size
+    let have_next = false
+    for part in parts {
+        if part.offset >= win_end {
+            if !have_next || part.offset < next_start {
+                next_start = part.offset
+                have_next = true
+            }
+        }
+    }
+    let bound = if have_next {
+        next_start
+    } else if disk_size > MIB {
+        disk_size - MIB
+    } else {
+        0
+    }
+    if bound > win_end {
+        bound - win_end
+    } else {
+        0
+    }
+}
+
+/// win_size - size_min + gap - 16MiB, saturating at 0 at each
+/// step. Mirrors tunic.ps1 calcPartition (maxAvailable).
+pub fn max_shrinkable(win_size: u64, size_min: u64, gap: u64) -> u64 {
+    let shrinkable = 0
+    if win_size > size_min {
+        shrinkable = win_size - size_min
+    }
+    let with_gap = shrinkable + gap
+    let reserve = 16 * MIB
+    if with_gap > reserve {
+        with_gap - reserve
+    } else {
+        0
+    }
+}
+
+/// Bytes still to free up by shrinking: want - gap when the
+/// existing gap is too small, else 0. Mirrors tunic.ps1
+/// repartition (shrinkBy).
+pub fn shrink_needed(want_bytes: u64, gap: u64) -> u64 {
+    if want_bytes > gap {
+        want_bytes - gap
+    } else {
+        0
+    }
+}
+
+/// ISO size + 512MiB buffer, rounded up to a 1MiB multiple.
+/// Mirrors tunic.ps1 Get-StagingBytesForIso.
+pub fn staging_bytes(iso_bytes: u64) -> u64 {
+    let raw = iso_bytes + 512 * MIB
+    let mibs = (raw + MIB - 1) / MIB
+    mibs * MIB
+}
+
+/// ceil(iso / MiB) + 512MiB overhead, minimum 1024MiB.
+/// Mirrors tunic-swap.sh required staging size.
+pub fn required_stage_mib(iso_bytes: u64) -> u64 {
+    let iso_mib = (iso_bytes + MIB - 1) / MIB
+    let required = iso_mib + 512
+    if required < 1024 {
+        1024
+    } else {
+        required
+    }
+}
+
+/// Integer MiB value of a parted size field such as "999MiB"
+/// or "999.5MiB" (decimal part truncated, like tunic-swap.sh);
+/// 0 when the field does not parse.
+pub fn mib_size(field: str) -> u64 {
+    let cleaned = field.replace("MiB", "").replace("MB", "").replace(";", "").trim()
+    let int_part = try {
+        let pair = cleaned.split_once(".")?
+        pair.before
+    } catch {
+        std.NotFound {} => cleaned,
+    }
+    try {
+        std.num.parse_u64(int_part.trim())?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow {} => 0,
+    }
+}
+
+/// One free gap from parted machine output, in MiB. All-zero
+/// when the output has no usable free entry.
+pub struct Gap {
+    start_mib: u64,
+    end_mib: u64,
+    size_mib: u64,
+}
+
+/// Largest free gap in `parted -s -m unit MiB print free` machine
+/// output (tunic-swap.sh find_free_gap): lines are
+/// num:start:end:size:rest, free entries carry "free" in the
+/// field after size (with a trailing ";") or in the start field,
+/// and the entry number must be numeric.
+pub fn largest_gap_at(parted_text: str) -> Gap {
+    let best = Gap { start_mib: 0, end_mib: 0, size_mib: 0 }
+    for line in parted_text.lines() {
+        let fields = line.split(":")
+        if fields.len() >= 5 {
+            let numeric = try { std.num.parse_u64(fields[0])?; true } catch {
+                std.Malformed { .. } => false,
+                std.Overflow { .. } => false,
+            }
+            if numeric && (fields[4].starts_with("free") || fields[1].contains("free")) {
+                let size = mib_size(fields[3])
+                if size > best.size_mib {
+                    best = Gap { start_mib: mib_size(fields[1]), end_mib: mib_size(fields[2]), size_mib: size }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The part of `gap` to create a `want_mib` partition in: starts on
+/// the next whole MiB and leaves the rest of the gap free for the
+/// system being installed.
+pub fn staging_slice(gap: Gap, want_mib: u64) -> Gap {
+    let start = gap.start_mib + 1
+    let end = if start + want_mib < gap.end_mib { start + want_mib } else { gap.end_mib }
+    Gap { start_mib: start, end_mib: end, size_mib: want_mib }
+}
+
+/// Largest free-space size in MiB in parted machine output, 0 if none.
+pub fn largest_gap_mib(parted_text: str) -> u64 {
+    largest_gap_at(parted_text).size_mib
+}
+
+test "gap_after ends at the next partition" {
+    assert gap_after([Part { offset: 0, size: 100 }, Part { offset: 500, size: 100 }, Part { offset: 300, size: 50 }], 100, 100, 1000) == 100
+}
+
+test "max_shrinkable subtracts size_min and a 16MiB reserve" {
+    assert max_shrinkable(100 * MIB, 40 * MIB, 10 * MIB) == 54 * MIB
+    assert max_shrinkable(26 * MIB, 10 * MIB, 0) == 0
+}
+
+test "largest_gap_at reports start, end and size of the biggest gap" {
+    let text = "BYT;\n/dev/sda:51200MiB:scsi:512:512:gpt:ATA DISK:;\n1:1MiB:1049MiB:1048MiB:free;\n2:1049MiB:2048MiB:999MiB:fat32:EFI System:boot, esp;\n4:40960MiB:51200MiB:10240MiB:free;\n"
+    let gap = largest_gap_at(text)
+    assert gap.start_mib == 40960
+    assert gap.end_mib == 51200
+    assert gap.size_mib == 10240
+    let none = largest_gap_at("")
+    assert none.size_mib == 0
+}

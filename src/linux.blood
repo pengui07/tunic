@@ -1,0 +1,138 @@
+namespace tunic.linux
+
+/// One UEFI boot entry parsed from `efibootmgr` output: the 4 hex
+/// digits after `Boot`, the entry label, and whether it is active
+/// (the `*` right after the number).
+pub struct BootEnt { num: str, label: str, active: bool }
+
+/// Parse `efibootmgr` output into boot entries. A line is an entry
+/// iff it starts with `Boot` followed by 4 hex chars; `BootCurrent:`,
+/// `BootNext:` and `BootOrder:` lines are skipped, as is any other
+/// line that does not match.
+pub fn parse_efibootmgr(text: str) -> Vec<BootEnt> {
+    let out: Vec<BootEnt> = []
+    for line in text.lines() {
+        if line.len() < 8 { continue }
+        if !line.starts_with("Boot") { continue }
+        if std.text.is_ascii_hexdigit(line.byte(4)) && std.text.is_ascii_hexdigit(line.byte(5)) && std.text.is_ascii_hexdigit(line.byte(6)) && std.text.is_ascii_hexdigit(line.byte(7)) {
+            let active = line.len() > 8 && line.byte(8) == '*'
+            let start = if active { 9 } else { 8 }
+            let num_view: view str = line[4..8]
+            let label_view: view str = line[start..]
+            out.push(BootEnt { num: num_view.to_owned(), label: label_view.to_owned().trim(), active })
+        }
+    }
+    out
+}
+
+/// The value after `BootNext: ` on its line, trimmed, or `.None`
+/// when there is no such line (or its value is empty).
+pub fn bootnext_of(text: str) -> Option<str> {
+    for line in text.lines() {
+        if line.starts_with("BootNext:") {
+            let idx = line.find_sub_in(0, line.len(), ":") ?? 0
+            let start = idx + 1
+            let rest: view str = line[start..]
+            let value = rest.to_owned().trim()
+            if value.is_empty() {
+                return .None
+            }
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// Numbers of entries whose label starts with `Tunic Swap`
+/// (the `find_tunic_boot_entries` grep in tunic-swap.sh).
+pub fn tunic_swap_numbers(entries: Vec<BootEnt>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries {
+        if e.label.starts_with("Tunic Swap") {
+            out.push(e.num.clone())
+        }
+    }
+    out
+}
+
+/// Device for `blkid -L TUNIC_BOOT` output like
+/// `/dev/sdb1: LABEL="TUNIC_BOOT" UUID="..." TYPE="vfat"`: the part
+/// before the first `:`, trimmed. `.None` for empty input.
+pub fn blkid_device_of(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let idx = trimmed.find_sub_in(0, trimmed.len(), ":") ?? trimmed.len()
+    let head: view str = trimmed[0..idx]
+    let device = head.to_owned().trim()
+    if device.is_empty() { .None } else { .Some(device) }
+}
+
+/// Names of GPT disks from `lsblk -dno NAME,TYPE,PTTYPE` output
+/// (whitespace-separated NAME TYPE PTTYPE, one disk per line).
+pub fn gpt_disks(lsblk_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lsblk_text.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() >= 3 {
+            if fields[1] == "disk" && fields[2] == "gpt" {
+                out.push(fields[0].clone())
+            }
+        }
+    }
+    out
+}
+
+/// First line of `after` that does not appear in `before` — the
+/// `comm -13` trick tunic-swap.sh uses to find the partition it
+/// just created (lsblk PATH listings before/after mkpart).
+pub fn new_path_line(before: str, after: str) -> Option<str> {
+    let before_lines = before.lines()
+    for line in after.lines() {
+        if !before_lines.contains(line) {
+            return .Some(line.clone())
+        }
+    }
+    .None
+}
+
+/// First `list-space` step only: list disks and their partition
+/// table types. The per-disk `parted ... print free` steps need the
+/// disk name at runtime, so the executor generates them with
+/// `parted_free_plan` after parsing this output with `gpt_disks`.
+pub fn list_space_plan() -> Vec<tunic.Planned> {
+    [tunic.Planned { program: "lsblk", args: ["-dno", "NAME,TYPE,PTTYPE"] }]
+}
+
+/// `parted -s -m <disk> unit MiB print free` for one disk (the caller
+/// passes the device path). `-m` is the machine format that
+/// `disk.largest_gap_at` parses.
+pub fn parted_free_plan(disk: str) -> tunic.Planned {
+    tunic.Planned { program: "parted", args: ["-s", "-m", disk.clone(), "unit", "MiB", "print", "free"] }
+}
+
+/// The `status` probes from tunic-swap.sh, without their runtime
+/// wiring: `blkid` finds the TUNIC_BOOT device (parsed with
+/// `blkid_device_of`; the shell then passes it to the `lsblk` probe,
+/// which the executor may append), and one `efibootmgr` run serves
+/// both the boot-entry and the BootNext/BootCurrent sections.
+pub fn status_plan() -> Vec<tunic.Planned> {
+    [
+        tunic.Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] },
+        tunic.Planned { program: "efibootmgr", args: [] },
+        tunic.Planned { program: "lsblk", args: ["-o", "NAME,PATH,SIZE,FSTYPE,LABEL,UUID,MOUNTPOINTS"] },
+    ]
+}
+
+test "tunic_swap_numbers picks the Tunic Swap entries" {
+    let entries = parse_efibootmgr("Boot0001* Ubuntu\nBoot0002  Tunic Swap (fedora)\n")
+    let nums = tunic_swap_numbers(entries)
+    assert nums.len() == 1
+    assert nums[0] == "0002"
+}
+
+test "new_path_line finds the line added after mkpart" {
+    assert new_path_line("/dev/sda\n/dev/sda1\n", "/dev/sda\n/dev/sda1\n/dev/sda2\n") == .Some("/dev/sda2")
+    assert new_path_line("/dev/sda\n", "/dev/sda\n") == .None
+}

@@ -1,0 +1,1946 @@
+namespace tunic
+
+/// One external command, kept as data: install flows are built as
+/// plans of these first, then printed (dry run) or executed through
+/// the `Tool` service in tool.blood. Nothing destructive runs by
+/// accident while porting.
+pub struct Planned {
+    program: str,
+    args: Vec<str>,
+}
+
+/// Render `p` as one line, quoting arguments that contain spaces
+/// or quotes.
+pub fn render(p: Planned) -> str {
+    let line = p.program.clone()
+    for arg in p.args {
+        if arg.contains(" ") || arg.contains("\"") {
+            line.push(" \"")
+            line.push(arg.replace("\"", "\\\""))
+            line.push("\"")
+        } else {
+            line.push(" ")
+            line.push(arg)
+        }
+    }
+    line
+}
+
+/// The Windows boot-entry portion of the install as a plan:
+/// disable hibernation, mount the ESP, run the BCD sequence from
+/// boot.bcd_install_plan, unmount. (In the full flow the ESP file
+/// copies slot between the mountvol pair; the pre-flight checks,
+/// partitioning and ISO staging that precede this are not part of
+/// this plan yet.)
+pub fn install_plan() -> Vec<Planned> {
+    let bcd = boot.bcd_install_plan("%ProgramData%\\tunic", "", "Z", "/EFI/tunic/BOOTX64.EFI", "Tunic Fedora Installer")
+    let out: Vec<Planned> = []
+    out.push(Planned { program: "powercfg", args: ["/h", "off"] })
+    out.push(Planned { program: "mountvol", args: ["Z:", "/s"] })
+    for p in bcd {
+        out.push(p.clone())
+    }
+    out.push(Planned { program: "mountvol", args: ["Z:", "/d"] })
+    out
+}
+
+/// Parsed `stage` options (tunic-swap.sh cmd_stage flags).
+pub struct StageOpts {
+    iso: str,
+    partition: str,
+    create_on: str,
+    shrink_root: bool,
+    toram: bool,
+    size_mib: u64,
+    size_given: bool,
+    label: str,
+    efi: str,
+    no_bootnext: bool,
+    no_reboot: bool,
+    dry_run: bool,
+    yes: bool,
+    help: bool,
+    bad: str,
+}
+
+/// Parse stage arguments. `args` is the full argv (first user arg
+/// at [0]); a leading "stage" token is skipped, and a bare `*.iso`
+/// first arg is taken as the ISO (the tunic-swap.sh shorthand).
+pub fn parse_stage_args(args: Vec<str>) -> StageOpts {
+    let opts = StageOpts { iso: "", partition: "", create_on: "", shrink_root: false, toram: false, size_mib: 0, size_given: false, label: "", efi: "", no_bootnext: false, no_reboot: false, dry_run: false, yes: false, help: false, bad: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "stage" {
+            continue
+        }
+        if a == "--partition" || a == "--create-on" || a == "--size" || a == "--label" || a == "--efi" {
+            if i >= args.len() {
+                if opts.bad.is_empty() {
+                    opts.bad = a.clone()
+                }
+            } else {
+                let v = args[i].clone()
+                i += 1
+                if a == "--partition" {
+                    opts.partition = v
+                } else if a == "--create-on" {
+                    opts.create_on = v
+                } else if a == "--size" {
+                    opts.size_given = true
+                    opts.size_mib = stage_parse_mib(v)
+                } else if a == "--label" {
+                    opts.label = v
+                } else if a == "--efi" {
+                    opts.efi = v
+                }
+            }
+        } else if a == "--shrink-root" {
+            opts.shrink_root = true
+        } else if a == "--toram" {
+            opts.toram = true
+        } else if a == "--no-bootnext" {
+            opts.no_bootnext = true
+        } else if a == "--no-reboot" {
+            opts.no_reboot = true
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "-y" || a == "--yes" {
+            opts.yes = true
+        } else if a == "-h" || a == "--help" {
+            opts.help = true
+        } else if a.starts_with("-") {
+            if opts.bad.is_empty() {
+                opts.bad = a.clone()
+            }
+        } else if opts.iso.is_empty() {
+            opts.iso = a.clone()
+        } else if opts.bad.is_empty() {
+            opts.bad = a.clone()
+        }
+    }
+    opts
+}
+
+pub fn stage_parse_mib(text: str) -> u64 {
+    checks.parse_gb(text) ?? 0
+}
+
+pub fn label_or_default(opts: StageOpts) -> str {
+    if opts.label.is_empty() {
+        stage.default_label(opts.iso)
+    } else {
+        opts.label.clone()
+    }
+}
+
+/// Ask a yes/no question; true only for answers starting with y/Y.
+pub fn prompt_yes(question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$question [y/N] ")?
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let n = std.sys.Stdio.read_in(mut buf)?
+    if n == 0 {
+        return false
+    }
+    let text = try { buf.to_str()? } catch {
+        std.Malformed { .. } => ""
+    }
+    text.trim().lower().starts_with("y")
+}
+
+pub fn empty_output() -> std.sys.Output {
+    std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+}
+
+/// Best-effort unmount of both stage mounts; never fails.
+pub fn cleanup_mounts(iso_mnt: str, boot_mnt: str) needs { tunic.tool.Tool } {
+    let _ = tunic.tool.capture_status(Planned { program: "umount", args: [boot_mnt.clone()] }) ?? empty_output()
+    let _ = tunic.tool.capture_status(Planned { program: "umount", args: [iso_mnt.clone()] }) ?? empty_output()
+}
+
+/// True iff `name` is an installed command.
+pub fn have_command(name: str) -> bool needs { tunic.tool.Tool } fails { std.sys.IoError } {
+    let probe = tunic.tool.capture_status(Planned { program: "which", args: [name.clone()] })?
+    match probe.status {
+        .Code { code: 0 } => true
+        _ => false
+    }
+}
+
+/// The disk a partition is on and its number there (0 when `dev` is
+/// not a partition).
+pub struct Place {
+    disk: str,
+    partnum: u64,
+}
+
+pub fn part_place(dev: str) -> Place needs { tunic.tool.Tool } fails { std.sys.IoError } {
+    let real = tunic.tool.capture_status(Planned { program: "realpath", args: [dev.clone()] })?
+    let kname = stage.iso_name(real.stdout.trim())
+    let num = tunic.tool.capture_status(Planned { program: "cat", args: ["/sys/class/block/$kname/partition"] })?
+    let parent = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-dno", "PKNAME", dev.clone()] })?
+    let name = parent.stdout.trim()
+    if name.is_empty() {
+        return Place { disk: "", partnum: 0 }
+    }
+    Place { disk: "/dev/$name", partnum: checks.parse_gb(num.stdout) ?? 0 }
+}
+
+/// Why `target` must not be formatted for this ISO, or "" when it may be.
+pub fn target_problem(target: str, iso_size: u64) -> str needs { tunic.tool.Tool } fails { std.sys.IoError } {
+    let mnt = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-no", "MOUNTPOINTS", target.clone()] })?
+    if stage.protected_mountpoint(mnt.stdout) {
+        return "$target is mounted at a protected mountpoint, refusing"
+    }
+    if part_place(target)?.partnum == 0 {
+        return "$target is not a partition"
+    }
+    let sizes = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-dbno", "SIZE", target.clone()] })?
+    let bytes = checks.parse_gb(sizes.stdout) ?? 0
+    if bytes == 0 {
+        return "could not read the size of $target"
+    }
+    let floor_mib = (iso_size + disk.MIB - 1) / disk.MIB + 128
+    if bytes / disk.MIB < floor_mib {
+        return "$target is ${bytes / disk.MIB} MiB; this ISO needs at least $floor_mib MiB"
+    }
+    ""
+}
+
+/// Where on `dev` to create the staging partition, or `.None` (after
+/// printing why) when the disk is not GPT or has no large enough gap.
+pub fn find_slice(dev: str, want_mib: u64) -> Option<disk.Gap> needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = tunic.tool.capture_status(linux.parted_free_plan(dev))?
+    if !out.stdout.contains(":gpt:") {
+        std.sys.Stdio.eprintln("tunic stage: $dev is not a readable GPT disk\n")
+        return .None
+    }
+    let gap = disk.largest_gap_at(out.stdout)
+    if gap.size_mib < want_mib {
+        std.sys.Stdio.eprintln("tunic stage: no free gap of $want_mib MiB on $dev (largest: ${gap.size_mib} MiB)\n")
+        return .None
+    }
+    .Some(disk.staging_slice(gap, want_mib))
+}
+
+/// Print the stage plan without touching any disk. Returns false
+/// when target resolution already fails (no gap / no TUNIC_BOOT).
+pub fn run_stage_dry(opts: StageOpts, want_mib: u64, label: str, iso_size: u64) -> bool needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Stdio.write_out("dry run: stage ${opts.iso} (need $want_mib MiB)\n")?
+    let target = ""
+    let on_disk = opts.create_on.clone()
+    let gap_start = ""
+    let gap_end = ""
+    let shrink_steps: Vec<Planned> = []
+    if opts.shrink_root {
+        if shrink.plan_root(want_mib)? is .Some(plan) {
+            on_disk = plan.disk.clone()
+            shrink_steps = shrink.steps(plan)
+        } else {
+            return false
+        }
+        gap_start = "<freed-start>"
+        gap_end = "<freed-end>"
+        target = "<new TUNIC_BOOT partition>"
+    } else if !opts.create_on.is_empty() {
+        if find_slice(opts.create_on, want_mib)? is .Some(slice) {
+            gap_start = "${slice.start_mib}MiB"
+            gap_end = "${slice.end_mib}MiB"
+        } else {
+            return false
+        }
+        target = "<new TUNIC_BOOT partition>"
+    } else if !opts.partition.is_empty() {
+        target = opts.partition.clone()
+    } else {
+        let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] })?
+        if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
+            target = dev
+        } else {
+            std.sys.Stdio.eprintln("tunic stage: no existing TUNIC_BOOT partition; run 'tunic list-space' or pass --create-on, --shrink-root or --partition\n")
+            return false
+        }
+    }
+    if on_disk.is_empty() {
+        let problem = target_problem(target, iso_size)?
+        if !problem.is_empty() {
+            std.sys.Stdio.eprintln("tunic stage: $problem\n")
+            return false
+        }
+    }
+    tunic.tool.exec_planned(Planned { program: "mount", args: ["-o", "loop,ro", opts.iso.clone(), "<iso-mnt>"] }, true)?
+    std.sys.Stdio.write_out("+ probe <iso-mnt> (fat32 limits, efi loader)\n")?
+    for step in shrink_steps {
+        tunic.tool.exec_planned(step.clone(), true)?
+    }
+    if !on_disk.is_empty() {
+        tunic.tool.exec_planned(Planned { program: "parted", args: ["-s", on_disk.clone(), "mkpart", "TUNIC_BOOT", "fat32", gap_start.clone(), gap_end.clone()] }, true)?
+    }
+    tunic.tool.exec_planned(Planned { program: "mkfs.vfat", args: ["-F", "32", "-n", "TUNIC_BOOT", target.clone()] }, true)?
+    tunic.tool.exec_planned(Planned { program: "mount", args: [target.clone(), "<boot-mnt>"] }, true)?
+    let copy_args = stage.rsync_args()
+    copy_args.push("<iso-mnt>/")
+    copy_args.push("<boot-mnt>/")
+    tunic.tool.exec_planned(Planned { program: "rsync", args: copy_args }, true)?
+    std.sys.Stdio.write_out("+ wimlib-imagex split <iso-mnt>/sources/install.wim <boot-mnt>/sources/install.swm 3800 (only if needed)\n")?
+    std.sys.Stdio.write_out("+ point ISO label lookups in <boot-mnt> grub.cfg files at TUNIC_BOOT\n")?
+    if opts.toram {
+        std.sys.Stdio.write_out("+ add toram / rd.live.ram=1 to the live entries in <boot-mnt> grub.cfg files\n")?
+    }
+    std.sys.Stdio.write_out("+ write <boot-mnt>/.tunic-swap marker\n")?
+    let efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] }) ?? empty_output()
+    for num in linux.tunic_swap_numbers(linux.parse_efibootmgr(efi.stdout)) {
+        tunic.tool.exec_planned(Planned { program: "efibootmgr", args: ["-b", num.clone(), "-B"] }, true)?
+    }
+    let loader = if opts.efi.is_empty() { "<detected-efi-loader>" } else { opts.efi.clone() }
+    let create = boot.efibootmgr_create_plan("<disk>", "<part>", label, loader)
+    tunic.tool.exec_planned(create[0].clone(), true)?
+    if !opts.no_bootnext {
+        let bn = boot.efibootmgr_bootnext_plan("<new-entry>")
+        tunic.tool.exec_planned(bn[0].clone(), true)?
+    }
+    tunic.tool.exec_planned(Planned { program: "umount", args: ["<boot-mnt>"] }, true)?
+    tunic.tool.exec_planned(Planned { program: "umount", args: ["<iso-mnt>"] }, true)?
+    tunic.tool.exec_planned(Planned { program: "sync", args: [] }, true)?
+    std.sys.Stdio.write_out("dry run: no changes made\n")?
+    true
+}
+
+/// A GRUB config's text, or "" when it is not valid UTF-8.
+pub fn read_cfg(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => "",
+        std.sys.IoError { path, kind } => fail std.sys.io(kind, path),
+    }
+}
+
+/// The live stage flow (tunic-swap.sh cmd_stage steps 1-5). Returns
+/// the process exit code; mounts are cleaned up on every path.
+pub fn stage_live(opts: StageOpts, want_mib: u64, label: str, iso_size: u64) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } {
+    let iso_mnt = ""
+    let boot_mnt = ""
+    try {
+        if tunic.tool.capture(Planned { program: "id", args: ["-u"] })?.trim() != "0" {
+            std.sys.Stdio.eprintln("tunic stage: must run as root\n")
+            return 1
+        }
+        if !std.sys.Fs.exists("/sys/firmware/efi")? {
+            std.sys.Stdio.eprintln("tunic stage: UEFI boot not detected\n")
+            return 1
+        }
+        for tool_name in ["parted", "lsblk", "blkid", "mkfs.vfat", "efibootmgr"] {
+            let probe = tunic.tool.capture_status(Planned { program: "which", args: [tool_name.clone()] })?
+            let ok = match probe.status {
+                .Code { code: 0 } => true
+                _ => false
+            }
+            if !ok {
+                std.sys.Stdio.eprintln("tunic stage: required tool not found: $tool_name\n")
+                return 1
+            }
+        }
+        let target = ""
+        let gap = disk.Gap { start_mib: 0, end_mib: 0, size_mib: 0 }
+        let on_disk = opts.create_on.clone()
+        let shrink_plan: Option<shrink.ShrinkPlan> = .None
+        if opts.shrink_root {
+            if shrink.plan_root(want_mib)? is .Some(plan) {
+                on_disk = plan.disk.clone()
+                shrink_plan = .Some(plan)
+            } else {
+                return 1
+            }
+            target = "<created-partition>"
+        } else if !opts.partition.is_empty() {
+            target = opts.partition.clone()
+            if !std.sys.Fs.exists(target)? {
+                std.sys.Stdio.eprintln("tunic stage: partition not found: $target\n")
+                return 1
+            }
+        } else if !opts.create_on.is_empty() {
+            if find_slice(opts.create_on, want_mib)? is .Some(slice) {
+                gap = slice
+            } else {
+                return 1
+            }
+            target = "<created-partition>"
+        } else {
+            let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] })?
+            if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
+                target = dev
+            } else {
+                std.sys.Stdio.eprintln("tunic stage: no existing TUNIC_BOOT partition; run 'tunic list-space' or pass --create-on, --shrink-root or --partition\n")
+                return 1
+            }
+        }
+        if on_disk.is_empty() {
+            let problem = target_problem(target, iso_size)?
+            if !problem.is_empty() {
+                std.sys.Stdio.eprintln("tunic stage: $problem\n")
+                return 1
+            }
+        }
+        iso_mnt = tunic.tool.capture(Planned { program: "mktemp", args: ["-d", "/tmp/tunic-swap-iso.XXXXXX"] })?.trim().clone()
+        boot_mnt = tunic.tool.capture(Planned { program: "mktemp", args: ["-d", "/tmp/tunic-swap-boot.XXXXXX"] })?.trim().clone()
+        tunic.tool.exec_planned(Planned { program: "mount", args: ["-o", "loop,ro", opts.iso.clone(), iso_mnt.clone()] }, false)?
+        let files = stage.collect_files(iso_mnt)?
+        let bad = stage.oversized_files(files)
+        if !bad.is_empty() {
+            for p in bad {
+                std.sys.Stdio.eprintln("tunic stage: $p exceeds the FAT32 4 GiB file limit\n")
+            }
+            cleanup_mounts(iso_mnt, boot_mnt)
+            return 1
+        }
+        let wim_rel = ""
+        for f in files {
+            if f.path.lower() == "/sources/install.wim" {
+                wim_rel = f.path.clone()
+            }
+        }
+        let wim_split = stage.needs_wim_split(files)
+        // Checked here, before anything is created or formatted.
+        let have_rsync = have_command("rsync")?
+        if wim_split {
+            if !have_rsync || !have_command("wimlib-imagex")? {
+                std.sys.Stdio.eprintln("tunic stage: this Windows ISO needs rsync and wimlib-imagex (package wimlib-utils, wimtools or wimlib); nothing was changed\n")
+                cleanup_mounts(iso_mnt, boot_mnt)
+                return 1
+            }
+        }
+        let grub_cfgs: Vec<str> = []
+        let can_ram = false
+        for f in files {
+            if stage.is_grub_cfg(f.path) {
+                grub_cfgs.push(f.path.clone())
+                if opts.toram && stage.has_toram(stage.with_toram(read_cfg("${iso_mnt}${f.path}")?)) {
+                    can_ram = true
+                }
+            }
+        }
+        if opts.toram && !can_ram {
+            std.sys.Stdio.eprintln("tunic stage: --toram: no boot entry in this ISO can load into RAM; nothing was changed\n")
+            cleanup_mounts(iso_mnt, boot_mnt)
+            return 1
+        }
+        let loader_rel = ""
+        if !opts.efi.is_empty() {
+            let want = if opts.efi.starts_with("/") { opts.efi.clone() } else { "/${opts.efi}" }
+            if !std.sys.Fs.exists("${iso_mnt}${want}")? {
+                std.sys.Stdio.eprintln("tunic stage: --efi loader not found in ISO: $want\n")
+                cleanup_mounts(iso_mnt, boot_mnt)
+                return 1
+            }
+            loader_rel = want
+        } else {
+            let rel_paths: Vec<str> = []
+            for f in files {
+                rel_paths.push(f.path.clone())
+            }
+            if iso.detect_efi_loader(rel_paths) is .Some(found) {
+                loader_rel = found
+            } else {
+                std.sys.Stdio.eprintln("tunic stage: no UEFI loader found in ISO (use --efi)\n")
+                cleanup_mounts(iso_mnt, boot_mnt)
+                return 1
+            }
+        }
+        if !opts.yes {
+            let what = if shrink_plan is .Some(plan) { "shrink / on ${plan.part} by ${plan.fs_mib} MiB, then create a TUNIC_BOOT partition on ${plan.disk}" } else if target == "<created-partition>" { "create a TUNIC_BOOT partition on ${opts.create_on} and format it FAT32" } else { "format $target as FAT32 (TUNIC_BOOT)" }
+            if !prompt_yes("Stage ${opts.iso}: $what?")? {
+                std.sys.Stdio.eprintln("tunic stage: aborted\n")
+                cleanup_mounts(iso_mnt, boot_mnt)
+                return 1
+            }
+        }
+        if shrink_plan is .Some(plan) {
+            if !shrink.run(plan)? {
+                cleanup_mounts(iso_mnt, boot_mnt)
+                return 1
+            }
+            if find_slice(on_disk, want_mib)? is .Some(slice) {
+                gap = slice
+            } else {
+                cleanup_mounts(iso_mnt, boot_mnt)
+                return 1
+            }
+        }
+        if !on_disk.is_empty() {
+            let before = tunic.tool.capture(Planned { program: "lsblk", args: ["-lno", "PATH", on_disk.clone()] })?
+            tunic.tool.exec_planned(Planned { program: "parted", args: ["-s", on_disk.clone(), "mkpart", "TUNIC_BOOT", "fat32", "${gap.start_mib}MiB", "${gap.end_mib}MiB"] }, false)?
+            let _ = tunic.tool.capture_status(Planned { program: "partprobe", args: [on_disk.clone()] }) ?? empty_output()
+            let _ = tunic.tool.capture_status(Planned { program: "udevadm", args: ["settle"] }) ?? empty_output()
+            let after = tunic.tool.capture(Planned { program: "lsblk", args: ["-lno", "PATH", on_disk.clone()] })?
+            if linux.new_path_line(before, after) is .Some(new_dev) {
+                target = new_dev
+            } else {
+                std.sys.Stdio.eprintln("tunic stage: could not detect the newly created partition\n")
+                cleanup_mounts(iso_mnt, boot_mnt)
+                return 1
+            }
+        }
+        let mounts = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-no", "MOUNTPOINTS", target.clone()] })?
+        if !mounts.stdout.trim().is_empty() {
+            tunic.tool.exec_planned(Planned { program: "umount", args: [target.clone()] }, false)?
+        }
+        tunic.tool.exec_planned(Planned { program: "mkfs.vfat", args: ["-F", "32", "-n", "TUNIC_BOOT", target.clone()] }, false)?
+        let _ = tunic.tool.capture_status(Planned { program: "udevadm", args: ["settle"] }) ?? empty_output()
+        tunic.tool.exec_planned(Planned { program: "mount", args: [target.clone(), boot_mnt.clone()] }, false)?
+        if have_rsync {
+            let copy_args = stage.rsync_args()
+            if wim_split {
+                copy_args.push("--exclude=$wim_rel")
+            }
+            copy_args.push("${iso_mnt}/")
+            copy_args.push("${boot_mnt}/")
+            tunic.tool.exec_planned(Planned { program: "rsync", args: copy_args }, false)?
+        } else {
+            tunic.tool.exec_planned(Planned { program: "cp", args: ["-rL", "${iso_mnt}/.", "${boot_mnt}/"] }, false)?
+        }
+        if wim_split {
+            let cut = wim_rel.len() - stage.iso_name(wim_rel).len() - 1
+            let parent: view str = wim_rel[0..cut]
+            tunic.tool.exec_planned(Planned { program: "mkdir", args: ["-p", "${boot_mnt}${parent}"] }, false)?
+            tunic.tool.exec_planned(stage.wim_split_plan_at(iso_mnt, boot_mnt, wim_rel), false)?
+        }
+        for rel in grub_cfgs {
+            let path = "${boot_mnt}${rel}"
+            let old = read_cfg(path)?
+            let new = stage.with_label(old)
+            if opts.toram {
+                new = stage.with_toram(new)
+            }
+            if new != old {
+                std.sys.write_text(path, new)?
+            }
+        }
+        let stamp = tunic.tool.capture(Planned { program: "date", args: ["-u", "+%Y-%m-%dT%H:%M:%SZ"] })?
+        std.sys.write_text("${boot_mnt}/.tunic-swap", stage.marker_text(stage.iso_name(opts.iso), stamp.trim().clone(), loader_rel, wim_split, opts.toram))?
+        tunic.tool.exec_planned(Planned { program: "sync", args: [] }, false)?
+        let before_efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] })?
+        let before_entries = linux.parse_efibootmgr(before_efi.stdout)
+        let before_nums: Vec<str> = []
+        for e in before_entries {
+            before_nums.push(e.num.clone())
+        }
+        for num in linux.tunic_swap_numbers(before_entries) {
+            tunic.tool.exec_planned(Planned { program: "efibootmgr", args: ["-b", num.clone(), "-B"] }, false)?
+        }
+        let place = part_place(target)?
+        if place.partnum == 0 {
+            std.sys.Stdio.eprintln("tunic stage: could not determine disk/partition for $target\n")
+            cleanup_mounts(iso_mnt, boot_mnt)
+            return 1
+        }
+        let create_plan = boot.efibootmgr_create_plan(place.disk, "${place.partnum}", label, loader_rel)
+        tunic.tool.exec_planned(create_plan[0].clone(), false)?
+        let after_efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] })?
+        let after_entries = linux.parse_efibootmgr(after_efi.stdout)
+        let after_nums: Vec<str> = []
+        for e in after_entries {
+            after_nums.push(e.num.clone())
+        }
+        let new_num = ""
+        if boot.new_entry_number(before_nums, after_nums) is .Some(n) {
+            new_num = n
+        } else if linux.tunic_swap_numbers(after_entries).len() > 0 {
+            new_num = linux.tunic_swap_numbers(after_entries)[0].clone()
+        } else {
+            std.sys.Stdio.eprintln("tunic stage: could not determine the new boot entry\n")
+            cleanup_mounts(iso_mnt, boot_mnt)
+            return 1
+        }
+        if !opts.no_bootnext {
+            let bn = boot.efibootmgr_bootnext_plan(new_num)
+            tunic.tool.exec_planned(bn[0].clone(), false)?
+        }
+        cleanup_mounts(iso_mnt, boot_mnt)
+        let _ = tunic.tool.capture_status(Planned { program: "sync", args: [] }) ?? empty_output()
+        std.sys.Stdio.write_out("staged ${opts.iso} on $target (label $label)\n")?
+        if !opts.no_reboot {
+            if opts.yes {
+                std.sys.Stdio.write_out("skipping reboot (--yes does not reboot in the Blood rewrite)\n")?
+            } else if prompt_yes("Reboot now into '$label'?")? {
+                tunic.tool.exec_planned(Planned { program: "reboot", args: [] }, false)?
+            } else {
+                std.sys.Stdio.write_out("not rebooting; run 'sudo reboot' when ready\n")?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            cleanup_mounts(iso_mnt, boot_mnt)
+            std.sys.Stdio.eprintln("tunic stage: i/o error ($kind)\n")
+            1
+        },
+        std.sys.Nonzero { output } => {
+            cleanup_mounts(iso_mnt, boot_mnt)
+            std.sys.Stdio.eprintln("tunic stage: command failed: ${output.stderr}\n")
+            1
+        },
+    }
+}
+
+/// `stage <iso>`: validate, plan (dry run) or execute the staging
+/// of a Linux ISO onto a temporary TUNIC_BOOT partition with a
+/// one-time BootNext entry (tunic-swap.sh cmd_stage).
+pub fn run_stage(args: Vec<str>) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let opts = parse_stage_args(args)
+        if opts.help {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        }
+        if !opts.bad.is_empty() {
+            std.sys.Stdio.eprintln("tunic stage: unexpected argument '${opts.bad}'\n")
+            return 2
+        }
+        if opts.iso.is_empty() {
+            std.sys.Stdio.eprintln("usage: tunic stage <iso> [--create-on DISK | --shrink-root | --partition DEV] [--toram] [--size MiB] [--efi PATH] [--no-bootnext] [--no-reboot] [--dry-run] [-y]\n")
+            return 2
+        }
+        if !std.sys.Fs.exists(opts.iso)? {
+            std.sys.Stdio.eprintln("tunic stage: iso not found: ${opts.iso}\n")
+            return 2
+        }
+        let by_disk = !opts.create_on.is_empty()
+        if (!opts.partition.is_empty() && (by_disk || opts.shrink_root)) || (by_disk && opts.shrink_root) {
+            std.sys.Stdio.eprintln("tunic stage: use only one of --partition, --create-on and --shrink-root\n")
+            return 2
+        }
+        let iso_size = std.sys.Fs.stat(opts.iso)?.len
+        let iso_mib_ceil = (iso_size + disk.MIB - 1) / disk.MIB
+        if opts.size_given && opts.size_mib < iso_mib_ceil + 128 {
+            std.sys.Stdio.eprintln("tunic stage: --size ${opts.size_mib} MiB is below the ISO+128 MiB minimum\n")
+            return 2
+        }
+        let want_mib = if opts.size_given { opts.size_mib } else { disk.required_stage_mib(iso_size) }
+        let label = label_or_default(opts)
+        if opts.dry_run {
+            if run_stage_dry(opts, want_mib, label, iso_size)? {
+                return 0
+            }
+            return 1
+        }
+        stage_live(opts, want_mib, label, iso_size)
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("tunic stage: could not use $path ($kind)\n")
+            1
+        },
+        std.sys.Nonzero { output } => {
+            std.sys.Stdio.eprintln("tunic stage: command failed: ${output.stderr}\n")
+            1
+        },
+    }
+}
+
+/// Parsed `cleanup` options (tunic-swap.sh cmd_cleanup flags, plus
+/// `--dry-run` which the shell version lacks).
+pub struct CleanupOpts {
+    keep_partition: bool,
+    yes: bool,
+    dry_run: bool,
+    help: bool,
+    bad: str,
+}
+
+pub fn parse_cleanup_args(args: Vec<str>) -> CleanupOpts {
+    let opts = CleanupOpts { keep_partition: false, yes: false, dry_run: false, help: false, bad: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "cleanup" {
+            continue
+        } else if a == "--keep-partition" {
+            opts.keep_partition = true
+        } else if a == "-y" || a == "--yes" {
+            opts.yes = true
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "-h" || a == "--help" {
+            opts.help = true
+        } else if opts.bad.is_empty() {
+            opts.bad = a.clone()
+        }
+    }
+    opts
+}
+
+/// True iff the partition at `dev` carries a `.tunic-swap` marker:
+/// checked at its current mountpoint, or after mounting it
+/// read-only into `tmp` (and unmounting again) when unmounted.
+pub fn marker_ok(dev: str, tmp: str) -> bool needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let mnt = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-no", "MOUNTPOINTS", dev.clone()] })?
+    let tokens = mnt.stdout.split_whitespace()
+    if tokens.len() > 0 {
+        return std.sys.Fs.exists("${tokens[0]}/.tunic-swap")?
+    }
+    tunic.tool.exec_planned(Planned { program: "mount", args: ["-o", "ro", dev.clone(), tmp.clone()] }, false)?
+    let ok = std.sys.Fs.exists("${tmp}/.tunic-swap")?
+    let _ = tunic.tool.capture_status(Planned { program: "umount", args: [tmp.clone()] }) ?? empty_output()
+    ok
+}
+
+pub fn run_cleanup_dry(opts: CleanupOpts) -> bool needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Stdio.write_out("dry run: cleanup\n")?
+    let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] }) ?? empty_output()
+    let target = ""
+    if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
+        target = dev
+    } else {
+        std.sys.Stdio.eprintln("tunic cleanup: no TUNIC_BOOT partition found; nothing to do\n")
+        return false
+    }
+    std.sys.Stdio.write_out("+ verify .tunic-swap marker on $target before deleting anything\n")?
+    let efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] }) ?? empty_output()
+    for num in linux.tunic_swap_numbers(linux.parse_efibootmgr(efi.stdout)) {
+        tunic.tool.exec_planned(Planned { program: "efibootmgr", args: ["-b", num.clone(), "-B"] }, true)?
+    }
+    if !opts.keep_partition {
+        tunic.tool.exec_planned(Planned { program: "parted", args: ["-s", "<disk>", "rm", "<partnum>"] }, true)?
+    }
+    tunic.tool.exec_planned(Planned { program: "sync", args: [] }, true)?
+    std.sys.Stdio.write_out("dry run: no changes made\n")?
+    true
+}
+
+/// The live cleanup flow (tunic-swap.sh cmd_cleanup), with one
+/// deliberate fix: the marker is verified and the user confirms
+/// BEFORE any NVRAM entry is deleted. The shell original deletes
+/// entries first and only then checks the marker.
+pub fn cleanup_live(opts: CleanupOpts) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } {
+    let tmp = ""
+    try {
+        if tunic.tool.capture(Planned { program: "id", args: ["-u"] })?.trim() != "0" {
+            std.sys.Stdio.eprintln("tunic cleanup: must run as root\n")
+            return 1
+        }
+        if !std.sys.Fs.exists("/sys/firmware/efi")? {
+            std.sys.Stdio.eprintln("tunic cleanup: UEFI boot not detected\n")
+            return 1
+        }
+        for tool_name in ["efibootmgr", "blkid", "lsblk"] {
+            let probe = tunic.tool.capture_status(Planned { program: "which", args: [tool_name.clone()] })?
+            let ok = match probe.status {
+                .Code { code: 0 } => true
+                _ => false
+            }
+            if !ok {
+                std.sys.Stdio.eprintln("tunic cleanup: required tool not found: $tool_name\n")
+                return 1
+            }
+        }
+        if !opts.keep_partition {
+            let probe = tunic.tool.capture_status(Planned { program: "which", args: ["parted"] })?
+            let ok = match probe.status {
+                .Code { code: 0 } => true
+                _ => false
+            }
+            if !ok {
+                std.sys.Stdio.eprintln("tunic cleanup: required tool not found: parted\n")
+                return 1
+            }
+        }
+        let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] })?
+        let target = ""
+        if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
+            target = dev
+        } else {
+            std.sys.Stdio.eprintln("tunic cleanup: no TUNIC_BOOT partition found; nothing to do\n")
+            return 0
+        }
+        let mnt = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-no", "MOUNTPOINTS", target.clone()] })?
+        if stage.protected_mountpoint(mnt.stdout) {
+            std.sys.Stdio.eprintln("tunic cleanup: $target is mounted at a protected mountpoint, refusing\n")
+            return 1
+        }
+        tmp = tunic.tool.capture(Planned { program: "mktemp", args: ["-d", "/tmp/tunic-cleanup.XXXXXX"] })?.trim().clone()
+        if !marker_ok(target, tmp)? {
+            std.sys.Stdio.eprintln("tunic cleanup: no .tunic-swap marker on $target; refusing to delete anything\n")
+            let _ = tunic.tool.capture_status(Planned { program: "rmdir", args: [tmp.clone()] }) ?? empty_output()
+            return 1
+        }
+        let _ = tunic.tool.capture_status(Planned { program: "rmdir", args: [tmp.clone()] }) ?? empty_output()
+        tmp = ""
+        let place = part_place(target)?
+        let partnum = place.partnum
+        if !opts.keep_partition && partnum == 0 {
+            std.sys.Stdio.eprintln("tunic cleanup: could not determine partition number for $target\n")
+            return 1
+        }
+        if !opts.yes {
+            let keep_text = if opts.keep_partition { " (keeping the partition)" } else { "" }
+            if !prompt_yes("Delete Tunic Swap boot entries$keep_text for $target?")? {
+                std.sys.Stdio.eprintln("tunic cleanup: aborted\n")
+                return 1
+            }
+        }
+        let efi = tunic.tool.capture_status(Planned { program: "efibootmgr", args: [] })?
+        for num in linux.tunic_swap_numbers(linux.parse_efibootmgr(efi.stdout)) {
+            tunic.tool.exec_planned(Planned { program: "efibootmgr", args: ["-b", num.clone(), "-B"] }, false)?
+        }
+        if opts.keep_partition {
+            std.sys.Stdio.write_out("cleanup: boot entries deleted; partition $target kept\n")?
+            return 0
+        }
+        let mounts = tunic.tool.capture_status(Planned { program: "lsblk", args: ["-no", "MOUNTPOINTS", target.clone()] })?
+        if !mounts.stdout.trim().is_empty() {
+            tunic.tool.exec_planned(Planned { program: "umount", args: [target.clone()] }, false)?
+        }
+        tunic.tool.exec_planned(Planned { program: "parted", args: ["-s", place.disk.clone(), "rm", "${partnum}"] }, false)?
+        let _ = tunic.tool.capture_status(Planned { program: "partprobe", args: [place.disk.clone()] }) ?? empty_output()
+        tunic.tool.exec_planned(Planned { program: "sync", args: [] }, false)?
+        std.sys.Stdio.write_out("cleanup: removed $target and its boot entries\n")?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            cleanup_mounts(tmp, "")
+            std.sys.Stdio.eprintln("tunic cleanup: i/o error ($kind)\n")
+            1
+        },
+        std.sys.Nonzero { output } => {
+            cleanup_mounts(tmp, "")
+            std.sys.Stdio.eprintln("tunic cleanup: command failed: ${output.stderr}\n")
+            1
+        },
+    }
+}
+
+/// `cleanup`: remove Tunic Swap boot entries and the staging
+/// partition, after verifying the staging marker.
+pub fn run_cleanup(args: Vec<str>) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let opts = parse_cleanup_args(args)
+        if opts.help {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        }
+        if !opts.bad.is_empty() {
+            std.sys.Stdio.eprintln("tunic cleanup: unexpected argument '${opts.bad}'\n")
+            return 2
+        }
+        if opts.dry_run {
+            if run_cleanup_dry(opts)? {
+                return 0
+            }
+            return 1
+        }
+        cleanup_live(opts)
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.sys.Nonzero { .. } => 1,
+    }
+}
+
+/// Parsed `install` options (Windows flow).
+pub struct InstallOpts {
+    iso: str,
+    mode: str,
+    linux_gb: u64,
+    linux_gb_given: bool,
+    user: str,
+    password: str,
+    fullname: str,
+    hostname: str,
+    dry_run: bool,
+    yes: bool,
+    no_reboot: bool,
+    help: bool,
+    bad: str,
+}
+
+pub fn parse_install_args(args: Vec<str>) -> InstallOpts {
+    let opts = InstallOpts { iso: "", mode: "", linux_gb: 0, linux_gb_given: false, user: "", password: "", fullname: "", hostname: "", dry_run: false, yes: false, no_reboot: false, help: false, bad: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "install" {
+            continue
+        }
+        if a == "--iso" || a == "--mode" || a == "--linux-gb" || a == "--user" || a == "--password" || a == "--fullname" || a == "--hostname" {
+            if i >= args.len() {
+                if opts.bad.is_empty() {
+                    opts.bad = a.clone()
+                }
+            } else {
+                let v = args[i].clone()
+                i += 1
+                if a == "--iso" {
+                    opts.iso = v
+                } else if a == "--mode" {
+                    opts.mode = v
+                } else if a == "--linux-gb" {
+                    opts.linux_gb_given = true
+                    opts.linux_gb = checks.parse_linux_gb(v) ?? 0
+                    if opts.linux_gb == 0 && opts.bad.is_empty() {
+                        opts.bad = "--linux-gb $v (want a whole number of GB, like 50)"
+                    }
+                } else if a == "--user" {
+                    opts.user = v
+                } else if a == "--password" {
+                    opts.password = v
+                } else if a == "--fullname" {
+                    opts.fullname = v
+                } else if a == "--hostname" {
+                    opts.hostname = v
+                }
+            }
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "-y" || a == "--yes" {
+            opts.yes = true
+        } else if a == "--no-reboot" {
+            opts.no_reboot = true
+        } else if a == "-h" || a == "--help" {
+            opts.help = true
+        } else if a.starts_with("-") {
+            if opts.bad.is_empty() {
+                opts.bad = a.clone()
+            }
+        } else if opts.iso.is_empty() {
+            opts.iso = a.clone()
+        } else if opts.bad.is_empty() {
+            opts.bad = a.clone()
+        }
+    }
+    if opts.mode.is_empty() {
+        opts.mode = "dual"
+    }
+    opts
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v
+        .None => fallback.clone()
+    }
+}
+
+/// Windows drive letter hosting the OS (HOMEDRIVE, default C).
+pub fn win_letter() -> str needs { std.sys.Env } {
+    let v = env_or("HOMEDRIVE", "C")
+    if v.len() > 0 {
+        let s: view str = v[0..1]
+        s.to_owned()
+    } else {
+        "C"
+    }
+}
+
+pub fn state_dir() -> str needs { std.sys.Env } {
+    let p = env_or("ProgramData", "C:\\ProgramData")
+    "$p\\tunic"
+}
+
+pub fn find_free_letter() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for l in ["Z", "Y", "X", "W", "V", "U", "T", "S", "R", "Q", "P", "O", "N", "M", "L", "K", "J", "I", "H", "G", "F", "E", "D"] {
+        if !std.sys.Fs.exists("$l:\\")? {
+            return l.clone()
+        }
+    }
+    "Z"
+}
+
+/// Replace the `{loader}` placeholder argument with the GUID the
+/// executor captured from `bcdedit /copy`.
+pub fn subst_loader(p: Planned, token: str) -> Planned {
+    let args: Vec<str> = []
+    for a in p.args {
+        if a == "{loader}" {
+            args.push(token.clone())
+        } else {
+            args.push(a.clone())
+        }
+    }
+    Planned { program: p.program.clone(), args }
+}
+
+/// Filename-based family guess, used only to shape the dry-run
+/// plan (the live flow probes the mounted ISO).
+pub fn guess_family(iso_path: str) -> str {
+    let n = iso_path.lower()
+    if n.contains("ubuntu") || n.contains("mint") {
+        "casper"
+    } else if n.contains("fedora") {
+        "fedora-live"
+    } else {
+        "unknown"
+    }
+}
+
+pub struct Preflight {
+    is_admin: bool,
+    ram_bytes: u64,
+    os_major: u64,
+    info: windows.DiskInfo,
+    bitlocker_on: bool,
+}
+
+/// Read-only system probes (also run for --dry-run).
+pub fn run_preflight(letter: str) -> Preflight needs { tunic.tool.Tool } fails { std.sys.IoError, std.sys.Nonzero } {
+    let admin = tunic.tool.capture(windows.power_shell("[bool]([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"))?
+    let ram = checks.parse_gb(tunic.tool.capture(windows.power_shell("(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"))?) ?? 0
+    let os_major = checks.parse_gb(tunic.tool.capture(windows.power_shell("[System.Environment]::OSVersion.Version.Major"))?) ?? 0
+    let info = windows.parse_disk_info(tunic.tool.capture(windows.power_shell(windows.disk_info_script(letter)))?)
+    let bl = tunic.tool.capture_status(Planned { program: "manage-bde.exe", args: ["-status", "${letter}:"] })?
+    Preflight { is_admin: admin.trim() == "True", ram_bytes: ram, os_major: os_major, info: info, bitlocker_on: bl.stdout.contains("Protection On") }
+}
+
+/// Validate preflight results; prints problems. Dry runs continue
+/// past a non-elevated shell (plan only), live runs require admin.
+pub fn check_preflight(pre: Preflight, dry: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !pre.is_admin {
+        if dry {
+            std.sys.Stdio.write_out("warning: shell is not elevated; the live install must run as Administrator\n")?
+        } else {
+            std.sys.Stdio.eprintln("tunic install: administrator rights needed; close Tunic, right-click tunic.exe and choose Run as administrator\n")
+            return false
+        }
+    }
+    if pre.os_major < 10 {
+        std.sys.Stdio.eprintln("tunic install: Windows 10 or 11 required\n")
+        return false
+    }
+    if pre.ram_bytes < 3758096384 {
+        std.sys.Stdio.eprintln("tunic install: 4 GB or more RAM required\n")
+        return false
+    }
+    if !pre.info.is_gpt {
+        std.sys.Stdio.eprintln("tunic install: UEFI/GPT is required, but the Windows disk is MBR\n")
+        return false
+    }
+    if pre.bitlocker_on {
+        std.sys.Stdio.write_out("warning: BitLocker is ON; it will be suspended for 1 reboot while resizing (save your recovery key)\n")?
+    }
+    true
+}
+
+pub fn dismount_iso(iso_path: str) needs { tunic.tool.Tool } {
+    let _ = tunic.tool.capture_status(windows.power_shell("Dismount-DiskImage -ImagePath ${windows.ps_quote(iso_path)} -ErrorAction SilentlyContinue")) ?? empty_output()
+}
+
+/// Print the full Windows install plan (Fedora path) without
+/// changing anything. `family` is the dry-run filename guess.
+pub fn install_dry(opts: InstallOpts, pre: Preflight, iso_size: u64, letter: str, family: str) -> bool needs { tunic.tool.Tool, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let staging = disk.staging_bytes(iso_size)
+    let staging_gb = (staging + disk.GIB - 1) / disk.GIB
+    let linux_gb = if opts.linux_gb_given { opts.linux_gb } else { checks.min_linux_gb(family, true, staging_gb) }
+    let linux_bytes = linux_gb * disk.GIB
+    let gap0 = windows.gap_bytes(pre.info)
+    let max_bytes = disk.max_shrinkable(pre.info.size, pre.info.size_min, gap0)
+    let size_err = checks.size_error(linux_gb, checks.min_linux_gb(family, true, staging_gb), max_bytes / disk.GIB)
+    if !size_err.is_empty() {
+        std.sys.Stdio.eprintln("tunic install: $size_err\n")
+        return false
+    }
+    std.sys.Stdio.write_out("dry run: install ${opts.iso} (mode ${opts.mode}, linux ${linux_gb} GB, family ${family})\n")?
+    if family == "casper" {
+        tunic.tool.exec_planned(Planned { program: "powercfg", args: ["/h", "off"] }, true)?
+        tunic.tool.exec_planned(Planned { program: "reg.exe", args: ["ADD", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", "/V", "HiberbootEnabled", "/T", "REG_DWORD", "/D", "0", "/F"] }, true)?
+        if opts.mode == "dual" {
+            tunic.tool.exec_planned(Planned { program: "defrag.exe", args: ["${letter}:", "/X"] }, true)?
+            if pre.bitlocker_on {
+                tunic.tool.exec_planned(Planned { program: "manage-bde.exe", args: ["-protectors", "-disable", "${letter}:", "-RebootCount", "1"] }, true)?
+            }
+            if linux_bytes > gap0 {
+                let shrink = disk.shrink_needed(linux_bytes, gap0)
+                let new_size = ((pre.info.size - shrink) / disk.MIB) * disk.MIB
+                tunic.tool.exec_planned(windows.power_shell("Resize-Partition -DriveLetter ${letter} -Size ${new_size} -ErrorAction Stop"), true)?
+            }
+        }
+        tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/s"] }, true)?
+        tunic.tool.exec_planned(Planned { program: "curl.exe", args: ["-L", "-o", "<state>\\grub-2.04-for-windows.zip", "https://ftp.gnu.org/gnu/grub/grub-2.04-for-windows.zip"] }, true)?
+        tunic.tool.exec_planned(Planned { program: "<state>\\grub-2.04-for-windows\\grub-install.exe", args: ["--no-nvram", "--boot-directory=Z:\\boot", "--efi-directory=Z:\\", "--target=x86_64-efi"] }, true)?
+        std.sys.Stdio.write_out("+ download signed shimx64.efi if Secure Boot is on (else grubx64.efi)\n")?
+        std.sys.Stdio.write_out("+ copy files/grub.cfg to ESP boot/grub, write grub.var.cfg and expanded preseed.cfg\n")?
+        for p in boot.bcd_install_plan(state_dir(), "", "Z", "\\EFI\\grub\\shimx64.efi", "Tunic Linux Installer") {
+            tunic.tool.exec_planned(p.clone(), true)?
+        }
+        tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/d"] }, true)?
+        if !opts.no_reboot {
+            tunic.tool.exec_planned(Planned { program: "shutdown.exe", args: ["/r", "/t", "0"] }, true)?
+        }
+        std.sys.Stdio.write_out("dry run: no changes made\n")?
+        return true
+    }
+    tunic.tool.exec_planned(Planned { program: "powercfg", args: ["/h", "off"] }, true)?
+    tunic.tool.exec_planned(Planned { program: "reg.exe", args: ["ADD", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", "/V", "HiberbootEnabled", "/T", "REG_DWORD", "/D", "0", "/F"] }, true)?
+    tunic.tool.exec_planned(Planned { program: "defrag.exe", args: ["${letter}:", "/X"] }, true)?
+    if pre.bitlocker_on {
+        tunic.tool.exec_planned(Planned { program: "manage-bde.exe", args: ["-protectors", "-disable", "${letter}:", "-RebootCount", "1"] }, true)?
+    }
+    let gap_now = gap0
+    if opts.mode == "dual" && linux_bytes > gap0 {
+        let shrink = disk.shrink_needed(linux_bytes, gap0)
+        let new_size = ((pre.info.size - shrink) / disk.MIB) * disk.MIB
+        tunic.tool.exec_planned(windows.power_shell("Resize-Partition -DriveLetter ${letter} -Size ${new_size} -ErrorAction Stop"), true)?
+        gap_now = linux_bytes
+    }
+    std.sys.Stdio.write_out("+ remove stale TUNIC_BOOT partitions on disk ${pre.info.number} (if any)\n")?
+    if gap_now < staging {
+        let shrink2 = staging - gap_now + 16 * disk.MIB
+        let cur_size = if opts.mode == "dual" && linux_bytes > gap0 { pre.info.size - (linux_bytes - gap0) } else { pre.info.size }
+        let new_size2 = ((cur_size - shrink2) / disk.MIB) * disk.MIB
+        if new_size2 < pre.info.size_min {
+            std.sys.Stdio.eprintln("tunic install: not enough free space for the staging partition\n")
+            return false
+        }
+        tunic.tool.exec_planned(windows.power_shell("Resize-Partition -DriveLetter ${letter} -Size ${new_size2} -ErrorAction Stop"), true)?
+    }
+    tunic.tool.exec_planned(windows.power_shell("New-Partition -DiskNumber ${pre.info.number} -Size ${staging} -DriveLetter S -ErrorAction Stop | Format-Volume -FileSystem FAT32 -NewFileSystemLabel TUNIC_BOOT -Force -ErrorAction Stop"), true)?
+    tunic.tool.exec_planned(windows.power_shell("Copy-Item -Path '<iso-drive>:\\*' -Destination 'S:\\' -Recurse -Force -ErrorAction Stop"), true)?
+    std.sys.Stdio.write_out("+ write S:\\.tunic-fedora-boot marker\n")?
+    if family != "fedora-live" {
+        std.sys.Stdio.write_out("+ write S:\\ks.cfg kickstart\n")?
+    }
+    std.sys.Stdio.write_out("+ verify kernel/initrd on staging\n")?
+    tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/s"] }, true)?
+    std.sys.Stdio.write_out("+ copy EFI\\BOOT\\BOOTX64.EFI, grubx64.efi, mmx64.efi from staging to ESP EFI\\tunic (BOOTX64.EFI required)\n")?
+    std.sys.Stdio.write_out("+ write grub.cfg to ESP EFI\\tunic, EFI\\BOOT and staging EFI\\BOOT\n")?
+    let state = state_dir()
+    for p in boot.bcd_install_plan(state, "", "Z", "\\EFI\\tunic\\BOOTX64.EFI", "Tunic Fedora Installer") {
+        tunic.tool.exec_planned(p.clone(), true)?
+    }
+    tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/d"] }, true)?
+    if !opts.no_reboot {
+        tunic.tool.exec_planned(Planned { program: "shutdown.exe", args: ["/r", "/t", "0"] }, true)?
+    }
+    std.sys.Stdio.write_out("dry run: no changes made\n")?
+    true
+}
+
+/// Execute a BCD install plan: capture the GUID from the /copy
+/// step, substitute `{loader}`, record it in `bcd.id` after
+/// /addfirst, and skip the before-backup when it already exists.
+/// Returns false (after printing why) when /copy yields no GUID.
+pub fn run_bcd_install_plan(plan: Vec<Planned>, state: str) -> bool needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let loader_token = ""
+    for p in plan {
+        if p.args.len() > 1 && p.args[0] == "/export" && p.args[1].ends_with("bcd-before.bak") && std.sys.Fs.exists(p.args[1])? {
+            continue
+        }
+        if p.args.contains("/copy") {
+            let out = tunic.tool.capture(p.clone())?
+            if windows.parse_guid(out) is .Some(g) {
+                loader_token = g
+            } else {
+                std.sys.Stdio.eprintln("tunic: bcdedit /copy did not return a loader GUID\n")
+                return false
+            }
+            continue
+        }
+        let step = subst_loader(p.clone(), loader_token)
+        tunic.tool.exec_planned(step.clone(), false)?
+        if step.args.contains("/addfirst") {
+            std.sys.write_text("${state}\\bcd.id", "${loader_token}\n")?
+        }
+    }
+    true
+}
+
+/// The casper (Ubuntu/Mint) live flow (tunic.ps1 installGrub):
+/// dual-boot resize, download grub-for-windows, grub-install to
+/// the ESP, tunic grub.cfg + grub.var.cfg, expanded preseed into
+/// the state dir, BCD entry to the shim (Secure Boot) or grubx64.
+/// The ISO stays on disk; the installer finds it via iso-scan.
+pub fn install_casper_live(opts: InstallOpts, pre: Preflight, iso_size: u64, letter: str) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let esp_letter = ""
+    try {
+        let username = checks.sanitize_username(if opts.user.is_empty() { env_or("USERNAME", "user") } else { opts.user.clone() })
+        let cred_err = checks.credential_error(opts.password, opts.password, !opts.user.is_empty(), true)
+        if !cred_err.is_empty() {
+            std.sys.Stdio.eprintln("$cred_err\n")
+            return 2
+        }
+        let staging_gb = (disk.staging_bytes(iso_size) + disk.GIB - 1) / disk.GIB
+        let linux_gb = if opts.linux_gb_given { opts.linux_gb } else { checks.min_linux_gb("casper", true, staging_gb) }
+        let linux_bytes = linux_gb * disk.GIB
+        let gap0 = windows.gap_bytes(pre.info)
+        if opts.mode == "dual" {
+            let max_bytes = disk.max_shrinkable(pre.info.size, pre.info.size_min, gap0)
+            let size_err = checks.size_error(linux_gb, checks.min_linux_gb("casper", true, staging_gb), max_bytes / disk.GIB)
+            if !size_err.is_empty() {
+                std.sys.Stdio.eprintln("tunic install: $size_err\n")
+                return 1
+            }
+            tunic.tool.exec_planned(Planned { program: "powercfg", args: ["/h", "off"] }, false)?
+            tunic.tool.exec_planned(Planned { program: "reg.exe", args: ["ADD", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", "/V", "HiberbootEnabled", "/T", "REG_DWORD", "/D", "0", "/F"] }, false)?
+            let _ = tunic.tool.capture_status(Planned { program: "defrag.exe", args: ["${letter}:", "/X"] }) ?? empty_output()
+            let _ = tunic.tool.capture_status(windows.power_shell("Optimize-Volume -DriveLetter ${letter} -Defrag -ErrorAction SilentlyContinue")) ?? empty_output()
+            if pre.bitlocker_on {
+                tunic.tool.exec_planned(Planned { program: "manage-bde.exe", args: ["-protectors", "-disable", "${letter}:", "-RebootCount", "1"] }, false)?
+                std.sys.Stdio.write_out("warning: BitLocker suspended for 1 reboot; make sure you have the recovery key\n")?
+            }
+            if linux_bytes > gap0 {
+                let shrink = disk.shrink_needed(linux_bytes, gap0)
+                let new_size = ((pre.info.size - shrink) / disk.MIB) * disk.MIB
+                if new_size < pre.info.size_min {
+                    std.sys.Stdio.eprintln("tunic install: not enough shrinkable space on ${letter}:\n")
+                    return 1
+                }
+                tunic.tool.exec_planned(windows.power_shell("Resize-Partition -DriveLetter ${letter} -Size ${new_size} -ErrorAction Stop"), false)?
+            }
+        }
+        esp_letter = find_free_letter()?
+        tunic.tool.exec_planned(Planned { program: "mountvol", args: ["${esp_letter}:", "/s"] }, false)?
+        let sb = tunic.tool.capture_status(windows.power_shell("Confirm-SecureBootUEFI -ErrorAction SilentlyContinue"))?
+        let secure = sb.stdout.trim() == "True"
+        let state = state_dir()
+        std.sys.Fs.make_dir_all(state)?
+        let grub_dir = "${state}\\grub-2.04-for-windows"
+        if !std.sys.Fs.exists(grub_dir)? {
+            let zip_path = "${grub_dir}.zip"
+            tunic.tool.exec_planned(Planned { program: "curl.exe", args: ["-L", "-o", zip_path.clone(), "https://ftp.gnu.org/gnu/grub/grub-2.04-for-windows.zip"] }, false)?
+            tunic.tool.exec_planned(windows.power_shell("Expand-Archive -LiteralPath ${windows.ps_quote(zip_path)} -DestinationPath ${windows.ps_quote(state.clone())} -Force"), false)?
+            let _ = tunic.tool.capture_status(windows.power_shell("Remove-Item -LiteralPath ${windows.ps_quote(zip_path)} -Force -ErrorAction SilentlyContinue")) ?? empty_output()
+        }
+        tunic.tool.exec_planned(Planned { program: "${grub_dir}\\grub-install.exe", args: ["--no-nvram", "--boot-directory=${esp_letter}:\\boot", "--efi-directory=${esp_letter}:\\", "--target=x86_64-efi"] }, false)?
+        let grub_path_dir = "${esp_letter}:\\boot\\grub"
+        std.sys.Fs.make_dir_all("${esp_letter}:\\EFI\\grub")?
+        let efi_path = "\\EFI\\grub\\grubx64.efi"
+        if secure {
+            tunic.tool.exec_planned(Planned { program: "curl.exe", args: ["-L", "-o", "${esp_letter}:\\EFI\\grub\\shimx64.efi", windows.shim_url()] }, false)?
+            efi_path = "\\EFI\\grub\\shimx64.efi"
+        }
+        let cfg_dst = "${grub_path_dir}\\grub.cfg"
+        let cfg_orig = "${grub_path_dir}\\grub.orig.cfg"
+        if std.sys.Fs.exists(cfg_dst)? {
+            if std.sys.Fs.exists(cfg_orig)? {
+                std.sys.Fs.remove(cfg_orig)?
+            }
+            std.sys.Fs.rename(cfg_dst, cfg_orig)?
+        }
+        let grub_tpl = std.sys.Fs.read_text("files\\grub.cfg")?
+        std.sys.write_text(cfg_dst, grub_tpl)?
+        std.sys.write_text("${grub_path_dir}\\grub.var.cfg", "set iso_path='${windows.grub_path(opts.iso)}'\n")?
+        let locale = tunic.tool.capture(windows.power_shell("(Get-Culture).IetfLanguageTag"))?.trim().clone().replace("-", "_")
+        let language = tunic.tool.capture(windows.power_shell("(Get-Culture).TwoLetterISOLanguageName"))?.trim().clone()
+        let country = tunic.tool.capture(windows.power_shell("(New-Object System.Globalization.RegionInfo (Get-Culture).Name).TwoLetterISORegionName.toLower()"))?.trim().clone()
+        let hostname = if opts.hostname.is_empty() { env_or("COMPUTERNAME", "tunic").lower() } else { opts.hostname.clone() }
+        let fullname = if opts.fullname.is_empty() { username.clone() } else { opts.fullname.clone() }
+        let values = templates.preseed_values(opts.mode, "/dev/${templates.linux_disk_name(pre.info.is_nvme, pre.info.number)}", locale, language, country, "Etc/UTC", fullname, username, opts.password, hostname)
+        let preseed_tpl = std.sys.Fs.read_text("files\\preseed.cfg")?
+        std.sys.write_text("${state}\\preseed.cfg", templates.expand(preseed_tpl, values))?
+        let old_loader = if std.sys.Fs.exists("${state}\\bcd.id")? {
+            std.sys.Fs.read_text("${state}\\bcd.id")?.trim().clone()
+        } else {
+            ""
+        }
+        let plan = boot.bcd_install_plan(state, old_loader, esp_letter, efi_path, "Tunic Linux Installer")
+        if !run_bcd_install_plan(plan, state)? {
+            let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            return 1
+        }
+        let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+        esp_letter = ""
+        std.sys.Stdio.write_out("install: Tunic Linux Installer boot entry installed\n")?
+        if !opts.no_reboot {
+            if opts.yes {
+                std.sys.Stdio.write_out("skipping reboot (--yes does not reboot in the Blood rewrite)\n")?
+            } else if prompt_yes("Reboot now into the Linux installer?")? {
+                tunic.tool.exec_planned(Planned { program: "shutdown.exe", args: ["/r", "/t", "0"] }, false)?
+            } else {
+                std.sys.Stdio.write_out("not rebooting; run 'shutdown /r /t 0' when ready\n")?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            if !esp_letter.is_empty() {
+                let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            }
+            std.sys.Stdio.eprintln("tunic install: i/o error ($kind): $path\n")
+            1
+        },
+        std.sys.Nonzero { output } => {
+            if !esp_letter.is_empty() {
+                let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            }
+            std.sys.Stdio.eprintln("tunic install: command failed: ${failure_text(output)}\n")
+            1
+        },
+        std.Malformed { .. } => {
+            if !esp_letter.is_empty() {
+                let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            }
+            std.sys.Stdio.eprintln("tunic install: malformed file content\n")
+            1
+        },
+    }
+}
+
+/// The live Windows install flow (Fedora path of tunic.ps1).
+/// Casper ISOs branch to install_casper_live after inspect.
+pub fn install_live(opts: InstallOpts, iso_size: u64, letter: str) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let iso_letter = ""
+    let esp_letter = ""
+    try {
+        let pre = run_preflight(letter)?
+        if !check_preflight(pre, false)? {
+            return 1
+        }
+        if !opts.yes {
+            if !prompt_yes("Tunic will shrink ${letter}:, create a TUNIC_BOOT staging partition and add a boot entry. Back up first. Continue?")? {
+                std.sys.Stdio.eprintln("tunic install: aborted\n")
+                return 1
+            }
+        }
+        // Checked before anything is changed, not halfway through.
+        for name in ["grub.cfg", "preseed.cfg", "ks.cfg", "grub.fedora.cfg"] {
+            if !std.sys.Fs.exists("files\\$name")? {
+                std.sys.Stdio.eprintln("tunic install: files\\$name is missing; keep the files folder next to tunic.exe\n")
+                return 1
+            }
+        }
+        let mount_script = "__V__ = Mount-DiskImage -ImagePath ${windows.ps_quote(opts.iso)} -StorageType ISO -PassThru -ErrorAction Stop | Get-Volume | Select-Object -First 1; __V__.DriveLetter; __V__.FileSystemLabel"
+        let mount_out = tunic.tool.capture(windows.power_shell(mount_script.replace("__V__", windows.ps_var("v"))))?
+        let mlines = mount_out.lines()
+        if mlines.len() < 1 {
+            std.sys.Stdio.eprintln("tunic install: could not mount ISO\n")
+            return 1
+        }
+        iso_letter = mlines[0].trim().clone()
+        let iso_label = if mlines.len() > 1 { mlines[1].trim().clone() } else { "" }
+        let result = iso.probe_tree("${iso_letter}:")?
+        let family = iso.classify(result.probe)
+        if family == "unknown" {
+            std.sys.Stdio.eprintln("tunic install: unsupported ISO layout (family unknown)\n")
+            dismount_iso(opts.iso)
+            return 1
+        }
+        if family == "casper" {
+            dismount_iso(opts.iso)
+            return install_casper_live(opts, pre, iso_size, letter)
+        }
+        let need_creds = family != "fedora-live" && !opts.user.is_empty()
+        let username = checks.sanitize_username(if opts.user.is_empty() { env_or("USERNAME", "user") } else { opts.user.clone() })
+        let cred_err = checks.credential_error(opts.password, opts.password, need_creds, true)
+        if !cred_err.is_empty() {
+            std.sys.Stdio.eprintln("$cred_err\n")
+            dismount_iso(opts.iso)
+            return 2
+        }
+        let staging = disk.staging_bytes(iso_size)
+        let staging_gb = (staging + disk.GIB - 1) / disk.GIB
+        let linux_gb = if opts.linux_gb_given { opts.linux_gb } else { checks.min_linux_gb(family, true, staging_gb) }
+        let linux_bytes = linux_gb * disk.GIB
+        let gap0 = windows.gap_bytes(pre.info)
+        let max_bytes = disk.max_shrinkable(pre.info.size, pre.info.size_min, gap0)
+        let size_err = checks.size_error(linux_gb, checks.min_linux_gb(family, true, staging_gb), max_bytes / disk.GIB)
+        if !size_err.is_empty() {
+            std.sys.Stdio.eprintln("$size_err\n")
+            dismount_iso(opts.iso)
+            return 1
+        }
+        tunic.tool.exec_planned(Planned { program: "powercfg", args: ["/h", "off"] }, false)?
+        tunic.tool.exec_planned(Planned { program: "reg.exe", args: ["ADD", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", "/V", "HiberbootEnabled", "/T", "REG_DWORD", "/D", "0", "/F"] }, false)?
+        let _ = tunic.tool.capture_status(Planned { program: "defrag.exe", args: ["${letter}:", "/X"] }) ?? empty_output()
+        let _ = tunic.tool.capture_status(windows.power_shell("Optimize-Volume -DriveLetter ${letter} -Defrag -ErrorAction SilentlyContinue")) ?? empty_output()
+        if pre.bitlocker_on {
+            tunic.tool.exec_planned(Planned { program: "manage-bde.exe", args: ["-protectors", "-disable", "${letter}:", "-RebootCount", "1"] }, false)?
+            std.sys.Stdio.write_out("warning: BitLocker suspended for 1 reboot; make sure you have the recovery key\n")?
+        }
+        let cur_size = pre.info.size
+        let gap_now = gap0
+        if opts.mode == "dual" && linux_bytes > gap0 {
+            let shrink = disk.shrink_needed(linux_bytes, gap0)
+            let new_size = ((cur_size - shrink) / disk.MIB) * disk.MIB
+            if new_size < pre.info.size_min {
+                std.sys.Stdio.eprintln("tunic install: not enough shrinkable space on ${letter}:\n")
+                dismount_iso(opts.iso)
+                return 1
+            }
+            tunic.tool.exec_planned(windows.power_shell("Resize-Partition -DriveLetter ${letter} -Size ${new_size} -ErrorAction Stop"), false)?
+            cur_size = new_size
+            gap_now = linux_bytes
+        }
+        let stale = tunic.tool.capture(windows.power_shell("Get-Volume -FileSystemLabel TUNIC_BOOT -ErrorAction SilentlyContinue | Get-Partition -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PartitionNumber"))?
+        let removed_stale = false
+        for line in stale.lines() {
+            let n = checks.parse_gb(line) ?? 0
+            if n > 0 {
+                let script = "Remove-Partition -DiskNumber ${pre.info.number} -PartitionNumber $n -Confirm:${windows.ps_false()}"
+                tunic.tool.exec_planned(windows.power_shell(script), false)?
+                removed_stale = true
+            }
+        }
+        if removed_stale {
+            let fresh = windows.parse_disk_info(tunic.tool.capture(windows.power_shell(windows.disk_info_script(letter)))?)
+            pre.info = fresh
+            gap_now = windows.gap_bytes(pre.info)
+            cur_size = pre.info.size
+        }
+        if gap_now < staging {
+            let shrink2 = staging - gap_now + 16 * disk.MIB
+            let new_size2 = ((cur_size - shrink2) / disk.MIB) * disk.MIB
+            if new_size2 < pre.info.size_min {
+                std.sys.Stdio.eprintln("tunic install: not enough free space for the staging partition\n")
+                dismount_iso(opts.iso)
+                return 1
+            }
+            tunic.tool.exec_planned(windows.power_shell("Resize-Partition -DriveLetter ${letter} -Size ${new_size2} -ErrorAction Stop"), false)?
+            cur_size = new_size2
+        }
+        let stage_letter = find_free_letter()?
+        let new_part_script = "__P__ = New-Partition -DiskNumber ${pre.info.number} -Size ${staging} -DriveLetter ${stage_letter} -ErrorAction Stop; Format-Volume -Partition __P__ -FileSystem FAT32 -NewFileSystemLabel TUNIC_BOOT -Force -ErrorAction Stop | Out-Null; __P__.DriveLetter"
+        tunic.tool.exec_planned(windows.power_shell(new_part_script.replace("__P__", windows.ps_var("p"))), false)?
+        tunic.tool.exec_planned(windows.power_shell("Copy-Item -Path '${iso_letter}:\\*' -Destination '${stage_letter}:\\' -Recurse -Force -ErrorAction Stop"), false)?
+        std.sys.write_text("${stage_letter}:\\.tunic-fedora-boot", "Tunic Fedora Boot Partition\n${iso_label}\n")?
+        if family == "fedora-installer" {
+            let lang = tunic.tool.capture(windows.power_shell("(Get-Culture).IetfLanguageTag"))?.trim().clone().replace("-", "_")
+            lang.push(".UTF-8")
+            let hostname = if opts.hostname.is_empty() { env_or("COMPUTERNAME", "tunic").lower() } else { opts.hostname.clone() }
+            let fullname = if opts.fullname.is_empty() { username.clone() } else { opts.fullname.clone() }
+            let values: Map<str, str> = Map.new()
+            values.insert("LANG", lang)
+            values.insert("TIMEZONE", "Etc/UTC")
+            values.insert("UTC_FLAG", if opts.mode != "dual" { "--utc" } else { "" })
+            values.insert("HOSTNAME", hostname)
+            values.insert("USER_LINES", templates.kickstart_user_lines(fullname, username, opts.password))
+            values.insert("PARTITION_CMDS", templates.kickstart_partition_cmds(opts.mode, templates.linux_disk_name(pre.info.is_nvme, pre.info.number)))
+            let tpl = std.sys.Fs.read_text("files\\ks.cfg")?
+            std.sys.write_text("${stage_letter}:\\ks.cfg", templates.expand(tpl, values))?
+        }
+        let kernel_rel = if result.probe.kernel_path.starts_with("/") { result.probe.kernel_path[1..].clone() } else { result.probe.kernel_path.clone() }
+        let initrd_rel = if result.probe.initrd_path.starts_with("/") { result.probe.initrd_path[1..].clone() } else { result.probe.initrd_path.clone() }
+        if !std.sys.Fs.exists("${stage_letter}:\\${kernel_rel.replace("/", "\\")}")? || !std.sys.Fs.exists("${stage_letter}:\\${initrd_rel.replace("/", "\\")}")? {
+            std.sys.Stdio.eprintln("tunic install: kernel/initrd missing on staging partition\n")
+            dismount_iso(opts.iso)
+            return 1
+        }
+        esp_letter = find_free_letter()?
+        tunic.tool.exec_planned(Planned { program: "mountvol", args: ["${esp_letter}:", "/s"] }, false)?
+        std.sys.Fs.make_dir_all("${esp_letter}:\\EFI\\tunic")?
+        std.sys.Fs.make_dir_all("${esp_letter}:\\EFI\\BOOT")?
+        let copied_shim = false
+        for bin in ["BOOTX64.EFI", "grubx64.efi", "mmx64.efi"] {
+            let src = "${stage_letter}:\\EFI\\BOOT\\${bin}"
+            let src2 = "${stage_letter}:\\EFI\\fedora\\${bin}"
+            let chosen = if std.sys.Fs.exists(src)? {
+                src.clone()
+            } else if std.sys.Fs.exists(src2)? {
+                src2.clone()
+            } else {
+                ""
+            }
+            if !chosen.is_empty() {
+                let bytes = std.sys.Fs.read(chosen)?
+                std.sys.Fs.write("${esp_letter}:\\EFI\\tunic\\${bin}", bytes)?
+                if bin == "BOOTX64.EFI" {
+                    copied_shim = true
+                }
+            }
+        }
+        if !copied_shim {
+            std.sys.Stdio.eprintln("tunic install: ISO does not contain \\EFI\\BOOT\\BOOTX64.EFI required for Secure Boot\n")
+            let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            dismount_iso(opts.iso)
+            return 1
+        }
+        let grub_tpl = std.sys.Fs.read_text("files\\grub.fedora.cfg")?
+        let grub = templates.expand(grub_tpl, templates.fedora_grub_values(family, opts.mode == "full", pre.ram_bytes >= 5905580032, result.probe.has_repo, result.probe.linux_cmd, result.probe.initrd_cmd, result.probe.kernel_path, result.probe.initrd_path))
+        std.sys.write_text("${esp_letter}:\\EFI\\tunic\\grub.cfg", grub)?
+        let esp_boot_cfg = "${esp_letter}:\\EFI\\BOOT\\grub.cfg"
+        let esp_bak = "${esp_letter}:\\EFI\\BOOT\\grub.tunic.bak"
+        if std.sys.Fs.exists(esp_boot_cfg)? && !std.sys.Fs.exists(esp_bak)? {
+            let existing = try { std.sys.Fs.read_text(esp_boot_cfg)? } catch {
+                std.Malformed { .. } => "",
+                _ => ?,
+            }
+            if !existing.starts_with("# Tunic Linux Installer") {
+                let b = std.sys.Fs.read(esp_boot_cfg)?
+                std.sys.Fs.write(esp_bak, b)?
+            }
+        }
+        std.sys.write_text(esp_boot_cfg, grub)?
+        std.sys.write_text("${stage_letter}:\\EFI\\BOOT\\grub.cfg", grub)?
+        let state = state_dir()
+        std.sys.Fs.make_dir_all(state)?
+        let old_loader = if std.sys.Fs.exists("${state}\\bcd.id")? {
+            std.sys.Fs.read_text("${state}\\bcd.id")?.trim().clone()
+        } else {
+            ""
+        }
+        let plan = boot.bcd_install_plan(state, old_loader, esp_letter, "\\EFI\\tunic\\BOOTX64.EFI", "Tunic Fedora Installer")
+        if !run_bcd_install_plan(plan, state)? {
+            let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            dismount_iso(opts.iso)
+            return 1
+        }
+        dismount_iso(opts.iso)
+        let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+        esp_letter = ""
+        std.sys.Stdio.write_out("install: Fedora boot entry installed; staging on ${stage_letter}: (TUNIC_BOOT)\n")?
+        if !opts.no_reboot {
+            if opts.yes {
+                std.sys.Stdio.write_out("skipping reboot (--yes does not reboot in the Blood rewrite)\n")?
+            } else if prompt_yes("Reboot now into the Fedora installer?")? {
+                tunic.tool.exec_planned(Planned { program: "shutdown.exe", args: ["/r", "/t", "0"] }, false)?
+            } else {
+                std.sys.Stdio.write_out("not rebooting; run 'shutdown /r /t 0' when ready\n")?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            dismount_iso(opts.iso)
+            if !esp_letter.is_empty() {
+                let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            }
+            std.sys.Stdio.eprintln("tunic install: i/o error ($kind): $path\n")
+            1
+        },
+        std.sys.Nonzero { output } => {
+            dismount_iso(opts.iso)
+            if !esp_letter.is_empty() {
+                let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            }
+            std.sys.Stdio.eprintln("tunic install: command failed: ${failure_text(output)}\n")
+            1
+        },
+        std.Malformed { .. } => {
+            dismount_iso(opts.iso)
+            if !esp_letter.is_empty() {
+                let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            }
+            std.sys.Stdio.eprintln("tunic install: malformed file content\n")
+            1
+        },
+    }
+}
+
+/// Mount-DiskImage and the GRUB config both need a plain full path
+/// (no `\\?\` prefix, which `resolve` may add).
+fn full_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.sys.Fs.resolve(path)?.replace("/", "\\")
+    if p.starts_with("\\\\?\\") { p[4..].clone() } else { p }
+}
+
+/// What a failed tool said; bcdedit and friends complain on stdout.
+fn failure_text(output: std.sys.Output) -> str {
+    if output.stderr.trim().is_empty() { output.stdout.trim().clone() } else { output.stderr.trim().clone() }
+}
+
+/// `install`: Windows-side Fedora install without USB (preflight,
+/// inspect, shrink, staging partition, ESP + BCD, reboot prompt).
+pub fn run_install(args: Vec<str>) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        let opts = parse_install_args(args)
+        if opts.help {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        }
+        if !opts.bad.is_empty() {
+            std.sys.Stdio.eprintln("tunic install: unexpected argument '${opts.bad}'\n")
+            return 2
+        }
+        if opts.mode != "dual" && opts.mode != "full" && opts.mode != "custom" {
+            std.sys.Stdio.eprintln("tunic install: --mode must be dual, full or custom\n")
+            return 2
+        }
+        if opts.iso.is_empty() {
+            std.sys.Stdio.eprintln("usage: tunic install --iso <path> [--mode dual|full|custom] [--linux-gb N] [--dry-run]\n")
+            return 2
+        }
+        if !std.sys.Fs.exists(opts.iso)? {
+            std.sys.Stdio.eprintln("tunic install: iso not found: ${opts.iso}\n")
+            return 2
+        }
+        let letter = win_letter()
+        let iso_size = std.sys.Fs.stat(opts.iso)?.len
+        if opts.dry_run {
+            let pre = run_preflight(letter)?
+            if !check_preflight(pre, true)? {
+                return 1
+            }
+            if install_dry(opts, pre, iso_size, letter, guess_family(opts.iso))? {
+                return 0
+            }
+            return 1
+        }
+        opts.iso = full_path(opts.iso)?
+        install_live(opts, iso_size, letter)
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("tunic install: i/o error ($kind): $path\n")
+            1
+        },
+        std.sys.Nonzero { output } => {
+            std.sys.Stdio.eprintln("tunic install: command failed: ${failure_text(output)}\n")
+            1
+        },
+    }
+}
+
+/// `uninstall`: undo the Windows install (tunic.ps1 uninstall):
+/// delete the BCD entry, ESP `EFI\tunic` + grub.cfg handling,
+/// TUNIC_BOOT partitions, and the %ProgramData%\tunic state dir.
+/// C: is not grown back and hibernation is not re-enabled (same
+/// as the original).
+pub fn run_uninstall(args: Vec<str>) -> u8 needs { tunic.tool.Tool, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        let dry_run = args.contains("--dry-run")
+        let yes = args.contains("-y") || args.contains("--yes")
+        let help = args.contains("-h") || args.contains("--help")
+        if help {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        }
+        let state = state_dir()
+        let old_loader = if std.sys.Fs.exists("${state}\\bcd.id")? {
+            std.sys.Fs.read_text("${state}\\bcd.id")?.trim().clone()
+        } else {
+            ""
+        }
+        if dry_run {
+            std.sys.Stdio.write_out("dry run: uninstall\n")?
+            let guid = if old_loader.is_empty() { "<from-bcd.id>" } else { old_loader.clone() }
+            for p in boot.bcd_uninstall_plan(guid) {
+                tunic.tool.exec_planned(p.clone(), true)?
+            }
+            tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/s"] }, true)?
+            std.sys.Stdio.write_out("+ delete ESP EFI\\tunic; restore EFI\\BOOT\\grub.tunic.bak or delete Tunic grub.cfg; delete ESP boot\n")?
+            std.sys.Stdio.write_out("+ remove TUNIC_BOOT partitions\n")?
+            std.sys.Stdio.write_out("+ delete ${state}\n")?
+            tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/d"] }, true)?
+            std.sys.Stdio.write_out("dry run: no changes made\n")?
+            return 0
+        }
+        let admin = tunic.tool.capture(windows.power_shell("[bool]([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"))?
+        if admin.trim() != "True" {
+            std.sys.Stdio.eprintln("tunic uninstall: must run from an elevated PowerShell prompt\n")
+            return 1
+        }
+        if !yes && !prompt_yes("Remove the Tunic boot entry, ESP files, staging partitions and ${state}?")? {
+            std.sys.Stdio.eprintln("tunic uninstall: aborted\n")
+            return 1
+        }
+        let esp_letter = ""
+        try {
+            if !old_loader.is_empty() {
+                let plan = boot.bcd_uninstall_plan(old_loader)
+                tunic.tool.exec_planned(plan[0].clone(), false)?
+            }
+            esp_letter = find_free_letter()?
+            tunic.tool.exec_planned(Planned { program: "mountvol", args: ["${esp_letter}:", "/s"] }, false)?
+            if std.sys.Fs.exists("${esp_letter}:\\EFI\\tunic")? {
+                std.sys.Fs.remove_tree("${esp_letter}:\\EFI\\tunic")?
+            }
+            let esp_cfg = "${esp_letter}:\\EFI\\BOOT\\grub.cfg"
+            let esp_bak = "${esp_letter}:\\EFI\\BOOT\\grub.tunic.bak"
+            if std.sys.Fs.exists(esp_bak)? {
+                let b = std.sys.Fs.read(esp_bak)?
+                std.sys.Fs.write(esp_cfg, b)?
+                std.sys.Fs.remove(esp_bak)?
+            } else if std.sys.Fs.exists(esp_cfg)? {
+                let cfg = try { std.sys.Fs.read_text(esp_cfg)? } catch {
+                    std.Malformed { .. } => "",
+                    _ => ?,
+                }
+                if cfg.starts_with("# Tunic Linux Installer") {
+                    std.sys.Fs.remove(esp_cfg)?
+                }
+            }
+            if std.sys.Fs.exists("${esp_letter}:\\boot")? {
+                std.sys.Fs.remove_tree("${esp_letter}:\\boot")?
+            }
+            let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+            esp_letter = ""
+            let listing = tunic.tool.capture(windows.power_shell("(Get-Volume -FileSystemLabel TUNIC_BOOT -ErrorAction SilentlyContinue | Get-Partition -ErrorAction SilentlyContinue | Select-Object DiskNumber, PartitionNumber | ConvertTo-Csv -NoTypeInformation) -join \"`n\""))?
+            for line in listing.lines() {
+                let fields = line.split(",")
+                if fields.len() >= 2 {
+                    let disk_n = checks.parse_gb(fields[0].trim()) ?? 0
+                    let part_n = checks.parse_gb(fields[1].trim()) ?? 0
+                    if part_n > 0 {
+                        let script = "Remove-Partition -DiskNumber ${disk_n} -PartitionNumber ${part_n} -Confirm:${windows.ps_false()}"
+                        tunic.tool.exec_planned(windows.power_shell(script), false)?
+                    }
+                }
+            }
+            if std.sys.Fs.exists(state)? {
+                std.sys.Fs.remove_tree(state)?
+            }
+            std.sys.Stdio.write_out("uninstall: done\n")?
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                if !esp_letter.is_empty() {
+                    let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+                }
+                std.sys.Stdio.eprintln("tunic uninstall: i/o error ($kind)\n")
+                1
+            },
+            std.sys.Nonzero { output } => {
+                if !esp_letter.is_empty() {
+                    let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
+                }
+                std.sys.Stdio.eprintln("tunic uninstall: command failed: ${output.stderr}\n")
+                1
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.sys.Nonzero { .. } => 1,
+        std.Malformed { .. } => 1,
+    }
+}
+
+/// `list-space`: GPT disks from lsblk, then each disk's free gaps
+/// from parted (tunic-swap.sh cmd_list_space).
+pub fn run_list_space() needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError } {
+    let plan = linux.list_space_plan()
+    let listing = tunic.tool.capture_status(plan[0].clone())?
+    std.sys.Stdio.write_out(listing.stdout)?
+    for name in linux.gpt_disks(listing.stdout) {
+        let dev = "/dev/$name"
+        std.sys.Stdio.write_out("\n$dev:\n")?
+        let out = tunic.tool.capture_status(linux.parted_free_plan(dev))?
+        std.sys.Stdio.write_out(out.stdout)?
+        let gap = disk.largest_gap_mib(out.stdout)
+        std.sys.Stdio.write_out("largest free gap: $gap MiB\n")?
+    }
+}
+
+/// `status`: the TUNIC_BOOT partition, Tunic Swap boot entries and
+/// BootNext (tunic-swap.sh cmd_status).
+pub fn run_status() needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError } {
+    let plan = linux.status_plan()
+    let blkid = tunic.tool.capture_status(plan[0].clone())?
+    std.sys.Stdio.write_out(blkid.stdout)?
+    let efi = tunic.tool.capture_status(plan[1].clone())?
+    std.sys.Stdio.write_out(efi.stdout)?
+    for num in linux.tunic_swap_numbers(linux.parse_efibootmgr(efi.stdout)) {
+        std.sys.Stdio.write_out("tunic swap entry: $num\n")?
+    }
+    if linux.bootnext_of(efi.stdout) is .Some(next_num) {
+        std.sys.Stdio.write_out("BootNext: $next_num\n")?
+    }
+    let probe = plan[2].clone()
+    if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
+        probe.args.push(dev)
+    }
+    let listing = tunic.tool.capture_status(move probe)?
+    std.sys.Stdio.write_out(listing.stdout)?
+}
+
+/// `inspect <dir>`: classify a mounted or extracted ISO tree and
+/// report its EFI loader.
+pub fn run_inspect(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let result = iso.probe_tree(root)?
+    std.sys.Stdio.write_out("path: $root\n")?
+    std.sys.Stdio.write_out("family: ${iso.classify(result.probe)}\n")?
+    std.sys.Stdio.write_out("files: ${result.paths.len()}\n")?
+    if iso.detect_efi_loader(result.paths) is .Some(loader) {
+        std.sys.Stdio.write_out("efi_loader: $loader\n")?
+    } else {
+        std.sys.Stdio.write_out("efi_loader: none\n")?
+    }
+}
+
+pub fn usage() -> str {
+    "tunic - USB-Free OS swapper (Blood rewrite, in progress)\n\nusage: tunic <command>\n\n  plan           print the planned Windows install commands (dry run)\n  install --iso <path> [--mode dual|full|custom] [--linux-gb N] [--dry-run] [--user U --password P]  Windows: install Fedora from an ISO\n  list-space     Linux: show GPT disks and free space\n  stage <iso>    Linux: stage an ISO on a TUNIC_BOOT partition\n    --create-on DISK  use free space on DISK\n    --shrink-root     make room by shrinking a btrfs root (LUKS is fine)\n    --partition DEV   format and use DEV\n    --toram           run the installer from RAM, needed to erase the whole disk\n  status         show staging partition and boot entries\n  inspect <dir>  classify a mounted or extracted ISO tree\n  cleanup        remove staging partition and boot entries\n  uninstall      Windows: undo BCD entry and staging\n  version        print version\n  help           show this text\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.Tool } {
+    try {
+        let args = std.os.args()
+        let cmd = if args.len() > 0 { args[0].clone() } else { "" }
+        if cmd.is_empty() || cmd == "--no-elevate" {
+            provide { ui.WindowHost, gui.WindowsHost } {
+                if cmd.is_empty() && gui.WindowsHost.relaunch_as_admin() == 1 {
+                    return 0
+                }
+                let r = ui.app.Runner.open<ui.app.Main, gui.GuiMsg>()
+                defer r.close()
+                // Open the window before the loop so its size can be fixed.
+                r.sh.window_with(ui.app.MAIN, "Tunic", gui.window_spec())
+                r.reconcile_windows()
+                if !r.is_open(ui.app.MAIN) {
+                    return 2
+                }
+                let _ = gui.WindowsHost.enter_exe_dir()
+                let height = gui.WIN_H
+                let _ = gui.WindowsHost.fix_size(gui.WIN_W, height)
+                let state = gui.GuiState {}
+                while r.next(mut state, { (_s: gui.GuiState, mut sh: ui.app.Shell<ui.app.Main, gui.GuiMsg>) -> () =>
+                    sh.window_with(ui.app.MAIN, "Tunic", gui.window_spec())
+                }, { (_id: ui.app.Main, s: gui.GuiState, mut v: ui.View<gui.GuiMsg>) -> () =>
+                    gui.draw(s, mut v)
+                }, { (mut s: gui.GuiState, move msg: gui.GuiMsg, mut cmds: ui.Cmds<gui.GuiMsg>) -> () =>
+                        if msg is .Drawn {
+                            return
+                        }
+                        // Wake the loop once this change is on screen, to refit the window.
+                        cmds.after(std.time.millis(20), gui.GuiMsg.Drawn)
+                        // Clicks made while the install blocks the window arrive
+                        // afterwards; drop them so they cannot start another one.
+                        if s.busy && !(msg is .RunInstall) && !(msg is .InstallSettled) {
+                            return
+                        }
+                        match move msg {
+                            gui.GuiMsg.ModeDual => { s.mode = 0; s.armed = false; s.status = "" }
+                            gui.GuiMsg.ModeFull => { s.mode = 1; s.armed = false; s.status = "" }
+                            gui.GuiMsg.ModeCustom => { s.mode = 2; s.armed = false; s.status = "" }
+                            gui.GuiMsg.IsoChanged(v) => { s.iso = v; s.armed = false; s.status = "" }
+                            gui.GuiMsg.GbChanged(v) => { s.linux_gb = v; s.armed = false; s.status = "" }
+                            gui.GuiMsg.ToggleAgree => s.agree = !s.agree
+                            gui.GuiMsg.QuitClicked => cmds.quit()
+                            gui.GuiMsg.FindClicked => {
+                                let found = gui.discover_isos()
+                                let paths: Vec<str> = []
+                                let names = ""
+                                for e in found {
+                                    if !names.is_empty() {
+                                        names.push(", ")
+                                    }
+                                    names.push(e.name.clone())
+                                    paths.push(e.path.clone())
+                                }
+                                s.found = paths
+                                s.found_text = if names.is_empty() { "no ISOs found in ., iso/ or Downloads" } else { "found: $names" }
+                            }
+                            gui.GuiMsg.UseFirstClicked => {
+                                if s.found.len() > 0 {
+                                    s.iso = s.found[0].clone()
+                                    s.armed = false
+                                    s.status = "selected: ${s.iso}"
+                                } else {
+                                    s.status = "no ISO found yet; click Find ISOs first"
+                                }
+                            }
+                            gui.GuiMsg.InstallClicked => {
+                                if !s.agree {
+                                    s.status = "error: tick the disclaimer first"
+                                } else if s.iso.is_empty() {
+                                    s.status = "error: ISO path is empty"
+                                } else if !gui.gb_error(s).is_empty() {
+                                    s.status = "error: ${gui.gb_error(s)}"
+                                } else if !s.armed {
+                                    s.armed = true
+                                    s.status = "Click Install again to confirm - partitions will be modified."
+                                } else {
+                                    s.armed = false
+                                    s.busy = true
+                                    s.status = "Installing. This can take a while and the window will not respond; do not close it."
+                                    // Let the status paint before the install blocks.
+                                    cmds.after(std.time.millis(300), gui.GuiMsg.RunInstall)
+                                }
+                            }
+                            gui.GuiMsg.RunInstall => {
+                                s.status = gui.gui_install(s)
+                                cmds.after(std.time.millis(500), gui.GuiMsg.InstallSettled)
+                            }
+                            gui.GuiMsg.InstallSettled => s.busy = false
+                            gui.GuiMsg.Drawn => {}
+                        }
+                    }) {
+                    let fitted = height
+                    if r.find_slot(ui.app.MAIN) is .Some(slot) {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(open) {
+                            if open.session.scene.rect_of(gui.body_id()) is .Some(body) {
+                                fitted = gui.fitted_height(body)
+                            }
+                            r.restore_slot(slot, move open)
+                        }
+                    }
+                    if fitted != height {
+                        height = fitted
+                        let _ = gui.WindowsHost.fix_size(gui.WIN_W, height)
+                    }
+                }
+                0
+            }
+        } else if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            std.sys.Stdio.write_out(usage())?
+            0
+        } else if cmd == "version" || cmd == "--version" {
+            std.sys.Stdio.write_out("tunic 0.1.0 (blood rewrite)\n")?
+            0
+        } else if cmd == "plan" {
+            for p in install_plan() {
+                tunic.tool.exec_planned(p.clone(), true)?
+            }
+            0
+        } else if cmd == "list-space" {
+            run_list_space()?
+            0
+        } else if cmd == "status" {
+            run_status()?
+            0
+        } else if cmd == "inspect" {
+            if args.len() > 1 {
+                run_inspect(args[1].clone())?
+                0
+            } else {
+                std.sys.Stdio.eprintln("usage: tunic inspect <mounted-iso-dir>\n")
+                2
+            }
+        } else if cmd == "install" {
+            run_install(args.clone())
+        } else if cmd == "stage" || cmd.ends_with(".iso") {
+            run_stage(args.clone())
+        } else if cmd == "cleanup" {
+            run_cleanup(args.clone())
+        } else if cmd == "uninstall" {
+            run_uninstall(args.clone())
+        } else {
+            std.sys.Stdio.eprintln("tunic: unknown command '$cmd'\n")
+            std.sys.Stdio.write_out(usage())?
+            2
+        }
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.sys.Nonzero { .. } => 1,
+    }
+}
+
+test "prompt_yes accepts y and rejects other answers" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("y\n")
+        assert prompt_yes("ok?")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("[y/N]")
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("n\n")
+        assert !prompt_yes("ok?")?
+    }
+}
+
+test "install dry run prints the fedora plan through the fake" {
+    provide { std.sys.MemFs, std.sys.Env.Test, tunic.tool.Tool.Fake, std.sys.Stdio.Capture } {
+        std.sys.write_text("/Fedora.iso", "x")?
+        let code = run_install(["install", "--iso", "/Fedora.iso", "--mode", "dual", "--linux-gb", "200", "--dry-run"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("dry run: install /Fedora.iso")
+        assert out.contains("Resize-Partition")
+        assert out.contains("bcdedit /copy")
+        assert out.ends_with("dry run: no changes made\n")
+    }
+}
+
+test "uninstall dry run prints the recorded guid deletion" {
+    provide { std.sys.MemFs, std.sys.Env.Test, tunic.tool.Tool.Fake, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("C:\\ProgramData\\tunic")?
+        std.sys.write_text("C:\\ProgramData\\tunic\\bcd.id", "{11111111-2222-3333-4444-555555555555}\n")?
+        let code = run_uninstall(["uninstall", "--dry-run"])
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("bcdedit /delete {11111111-2222-3333-4444-555555555555} /cleanup /f")
+        assert out.ends_with("dry run: no changes made\n")
+    }
+}
+
+test "stage dry run creates a partition no bigger than the ISO needs" {
+    provide { std.sys.MemFs, tunic.tool.Tool.Fake, std.sys.Stdio.Capture } {
+        std.sys.write_text("/Win11.iso", "x")?
+        assert run_stage(["stage", "/Win11.iso", "--create-on", "/dev/sda", "--size", "500", "--dry-run"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("mkpart TUNIC_BOOT fat32 1050MiB 1550MiB")
+    }
+}

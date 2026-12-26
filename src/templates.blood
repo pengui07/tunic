@@ -1,0 +1,143 @@
+namespace tunic.templates
+
+/// Replace every `{{<KEY>}}` in `tpl` for each key in `values`.
+/// Mirrors `Expand-Placeholders` in `tunic.ps1` (lines 921-927):
+/// placeholders whose key is absent from `values` are left untouched.
+pub fn expand(tpl: str, values: Map<str, str>) -> str {
+    let out = tpl.clone()
+    for k in values.keys_view() {
+        let .Some(v) = values.lookup(k) else { continue }
+        out = out.replace("{{${k}}}", v)
+    }
+    out
+}
+
+/// The Fedora kickstart partitioning commands for `mode`.
+/// Mirrors `Build-FedoraKickstart` in `tunic.ps1` (lines 1047-1063)
+/// verbatim, including the trailing newline the PowerShell
+/// here-strings carry for `full` and `dual` (the `custom` comment
+/// has none).
+pub fn kickstart_partition_cmds(mode: str, disk: str) -> str {
+    if mode == "full" {
+        "clearpart --all --initlabel\nautopart --type=btrfs\n"
+    } else if mode == "dual" {
+        "clearpart --none\npart /boot --fstype=\"ext4\" --size=1024 --ondisk=$disk\npart btrfs.1 --fstype=\"btrfs\" --size=1 --grow --ondisk=$disk\nbtrfs none --label=fedora btrfs.1\nbtrfs /     --subvol --name=root  fedora\nbtrfs /home --subvol --name=home  fedora\n"
+    } else {
+        "# Interactive partitioning in Anaconda"
+    }
+}
+
+/// The Linux disk name for disk `index`.
+/// The PowerShell original (`tunic.ps1` line 1045) hardcodes
+/// `nvme0n1` for NVMe disks and uses `sd` plus `char(97 + Number)`
+/// otherwise. This version generalizes the NVMe name to
+/// `nvme<index>n1` so the index is honored for both kinds.
+pub fn linux_disk_name(is_nvme: bool, index: u64) -> str {
+    if is_nvme {
+        "nvme${index}n1"
+    } else {
+        let letter = std.text.from_scalar((97 + index).to_u32())
+        "sd$letter"
+    }
+}
+
+/// Placeholder values for `files/grub.fedora.cfg`, mirroring
+/// `Build-FedoraGrubCfg` in `tunic.ps1` (lines 1081-1119): titles
+/// and kernel arguments per family, RAM-load primary entry only
+/// for full-disk installs with enough RAM.
+pub fn fedora_grub_values(family: str, is_full: bool, enough_ram: bool, has_repo: bool, linux_cmd: str, initrd_cmd: str, kernel_path: str, initrd_path: str) -> Map<str, str> {
+    let values: Map<str, str> = Map.new()
+    if family == "fedora-live" {
+        let primary_title = "Start Fedora Live Installer (Tunic)"
+        let primary_args = "root=live:LABEL=TUNIC_BOOT rd.live.image quiet rhgb"
+        if is_full && enough_ram {
+            primary_title = "Start Fedora Live Installer (Loaded to RAM)"
+            primary_args = "root=live:LABEL=TUNIC_BOOT rd.live.image rd.live.ram=1 quiet rhgb"
+        }
+        values.insert("PRIMARY_TITLE", primary_title.clone())
+        values.insert("PRIMARY_ARGS", primary_args.clone())
+        values.insert("ALT_TITLE", "Start Fedora Live (Load to RAM - rd.live.ram=1)")
+        values.insert("ALT_ARGS", "root=live:LABEL=TUNIC_BOOT rd.live.image rd.live.ram=1 quiet")
+        values.insert("NOMODESET_TITLE", "Start Fedora Live (Basic Graphics / nomodeset)")
+        values.insert("NOMODESET_ARGS", "root=live:LABEL=TUNIC_BOOT rd.live.image nomodeset")
+    } else {
+        let repo_arg = if has_repo { " inst.repo=hd:LABEL=TUNIC_BOOT" } else { "" }
+        values.insert("PRIMARY_TITLE", "Start Fedora Installer (Interactive)")
+        values.insert("PRIMARY_ARGS", "inst.stage2=hd:LABEL=TUNIC_BOOT${repo_arg} quiet")
+        values.insert("ALT_TITLE", "Start Fedora Installer (Automated Kickstart)")
+        values.insert("ALT_ARGS", "inst.stage2=hd:LABEL=TUNIC_BOOT${repo_arg} inst.ks=hd:LABEL=TUNIC_BOOT:/ks.cfg quiet")
+        values.insert("NOMODESET_TITLE", "Start Fedora Installer (Basic Graphics / nomodeset)")
+        values.insert("NOMODESET_ARGS", "inst.stage2=hd:LABEL=TUNIC_BOOT${repo_arg} inst.xdriver=vesa nomodeset")
+    }
+    values.insert("LINUX_CMD", linux_cmd.clone())
+    values.insert("INITRD_CMD", initrd_cmd.clone())
+    values.insert("KERNEL_PATH", kernel_path.clone())
+    values.insert("INITRD_PATH", initrd_path.clone())
+    values
+}
+
+/// Kickstart account lines. Without a password there are none, so
+/// Anaconda asks for the account itself.
+pub fn kickstart_user_lines(fullname: str, username: str, password: str) -> str {
+    if password.is_empty() {
+        "# Account: asked by the installer"
+    } else {
+        "rootpw --lock\nuser --name=$username --password=$password --plaintext --groups=wheel --gecos=\"$fullname\""
+    }
+}
+
+/// Preseed account lines. Without a password there are none, so
+/// the installer asks for the account itself.
+pub fn preseed_user_lines(fullname: str, username: str, password: str) -> str {
+    if password.is_empty() {
+        "# Account: asked by the installer"
+    } else {
+        "d-i passwd/user-fullname string $fullname\nd-i passwd/username string $username\nd-i passwd/user-password password $password\nd-i passwd/user-password-again password $password\nd-i user-setup/allow-password-weak boolean true"
+    }
+}
+
+/// Placeholder values for `files/preseed.cfg` (Ubuntu/Mint casper
+/// path). The mode-dependent lines mirror the conditionals the
+/// PowerShell template carried inline (preseed.cfg original
+/// lines 23-30, 38).
+pub fn preseed_values(mode: str, disk: str, locale: str, language: str, country: str, timezone: str, fullname: str, username: str, password: str, hostname: str) -> Map<str, str> {
+    let values: Map<str, str> = Map.new()
+    values.insert("DISK", disk.clone())
+    values.insert("INIT_AUTO_LINE", if mode == "dual" {
+        "d-i partman-auto/init_automatically_partition select biggest_free"
+    } else if mode == "full" {
+        "d-i partman-auto/init_automatically_partition select Guided - use entire disk"
+    } else {
+        ""
+    })
+    values.insert("METHOD_LINE", if mode == "full" { "d-i partman-auto/method string regular" } else { "" })
+    values.insert("CONFIRM_LINES", if mode == "custom" {
+        ""
+    } else {
+        "d-i partman-partitioning/confirm_write_new_label boolean true\nd-i partman-partitioning/choose_partition select finish\nd-i partman-partitioning/confirm boolean true\nd-i partman-partitioning/confirm_nooverwrite boolean true"
+    })
+    values.insert("LOCALE", locale.clone())
+    values.insert("LANGUAGE", language.clone())
+    values.insert("COUNTRY", country.clone())
+    values.insert("TIMEZONE", timezone.clone())
+    values.insert("UTC_BOOL", if mode != "dual" { "true" } else { "false" })
+    values.insert("USER_LINES", preseed_user_lines(fullname, username, password))
+    values.insert("HOSTNAME", hostname.clone())
+    values
+}
+
+test "kickstart dual mode clears nothing" {
+    assert kickstart_partition_cmds("dual", "sda").contains("clearpart --none")
+}
+
+test "preseed dual mode only uses free space" {
+    let dual = preseed_values("dual", "/dev/sda", "en_US", "en", "us", "Etc/UTC", "Bob", "bob", "", "host")
+    assert (dual.lookup("INIT_AUTO_LINE") ?? "").contains("biggest_free")
+    assert (dual.lookup("METHOD_LINE") ?? "") == ""
+}
+
+test "linux disk names follow the index" {
+    assert linux_disk_name(true, 0) == "nvme0n1"
+    assert linux_disk_name(false, 0) == "sda"
+    assert linux_disk_name(false, 1) == "sdb"
+}

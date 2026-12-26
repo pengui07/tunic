@@ -1,0 +1,230 @@
+namespace tunic.iso
+
+/// One local ISO file found on disk.
+pub struct IsoEntry {
+    name: str,
+    path: str,
+    size_bytes: u64,
+}
+
+/// Lowercase `s` with every backslash turned into a forward slash, for Windows path keys.
+pub fn lower_slash(s: str) -> str {
+    s.replace("\\", "/").lower()
+}
+
+/// Case-insensitive equality.
+pub fn eq_icase(a: str, b: str) -> bool {
+    a.lower() == b.lower()
+}
+
+/// Case-insensitive substring test.
+pub fn contains_icase(haystack: str, needle: str) -> bool {
+    haystack.lower().contains(needle.lower())
+}
+
+/// Case-insensitive suffix test.
+pub fn ends_icase(s: str, suffix: str) -> bool {
+    s.lower().ends_with(suffix.lower())
+}
+
+/// Dedupe directory paths case-insensitively, keeping the first occurrence and its order.
+pub fn dedupe_dirs(dirs: Vec<str>) -> Vec<str> {
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for d in dirs {
+        let key = lower_slash(d)
+        let dup = false
+        for s in seen {
+            if eq_icase(s, key) {
+                dup = true
+            }
+        }
+        if !dup {
+            seen.push(key)
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Stable partition: entries whose name contains "fedora" (any case) first.
+pub fn fedora_first(entries: Vec<IsoEntry>) -> Vec<IsoEntry> {
+    let fedora: Vec<IsoEntry> = []
+    let rest: Vec<IsoEntry> = []
+    for e in entries {
+        if contains_icase(e.name, "fedora") {
+            fedora.push(e.clone())
+        } else {
+            rest.push(e.clone())
+        }
+    }
+    for e in rest {
+        fedora.push(e.clone())
+    }
+    fedora
+}
+
+/// Facts probed from one mounted ISO, as plain data.
+pub struct IsoProbe {
+    has_casper_vmlinuz: bool,
+    has_live_squashfs: bool,
+    has_install_img: bool,
+    has_discinfo: bool,
+    boot_args: str,
+    label: str,
+    kernel_path: str = "",
+    initrd_path: str = "",
+    linux_cmd: str = "linuxefi",
+    initrd_cmd: str = "initrdefi",
+    has_repo: bool = false,
+}
+
+/// Classify an ISO into casper, fedora-live, fedora-installer, or unknown.
+pub fn classify(p: IsoProbe) -> str {
+    let live = p.has_live_squashfs || p.boot_args.contains("rd.live.image") || p.boot_args.contains("root=live:") || p.label.contains("Live") || p.label.contains("WS-Live") || p.label.contains("KDE")
+    let installer = p.has_install_img || p.boot_args.contains("inst.stage2") || p.label.contains("Fedora") || p.has_discinfo
+    if p.has_casper_vmlinuz {
+        "casper"
+    } else if live {
+        "fedora-live"
+    } else if installer {
+        "fedora-installer"
+    } else {
+        "unknown"
+    }
+}
+
+/// First known EFI loader among `paths`, in candidate order, matched case-insensitively.
+/// Falls back to the first `.efi` path under an EFI directory, else `.None`.
+pub fn detect_efi_loader(paths: Vec<str>) -> Option<str> {
+    let candidates: Vec<str> = [
+        "/EFI/BOOT/BOOTX64.EFI",
+        "/EFI/BOOT/SHIMX64.EFI",
+        "/EFI/BOOT/GRUBX64.EFI",
+        "/EFI/FEDORA/SHIMX64.EFI",
+        "/EFI/UBUNTU/SHIMX64.EFI",
+        "/EFI/DEBIAN/SHIMX64.EFI",
+        "/EFI/ARCH/GRUBX64.EFI",
+    ]
+    for cand in candidates {
+        for p in paths {
+            if ends_icase(p.replace("\\", "/"), cand) {
+                return .Some(p.clone())
+            }
+        }
+    }
+    for p in paths {
+        let key = lower_slash(p)
+        if key.ends_with(".efi") && key.contains("/efi/") {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Everything found under one probed tree: classification facts
+/// plus every file path (for EFI loader detection).
+pub struct ProbeResult {
+    probe: IsoProbe,
+    paths: Vec<str>,
+}
+
+/// Walk a mounted or extracted ISO tree at `root` (no trailing
+/// slash) and collect the probe facts `classify` needs: casper /
+/// LiveOS / install-image markers, `.discinfo`, and the first
+/// `linux`/`linuxefi` line of any `grub.cfg` as boot args. The
+/// volume label stays "" (not available from a tree), and symlinked
+/// directories are not followed.
+pub fn probe_tree(root: str) -> ProbeResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let probe = IsoProbe { has_casper_vmlinuz: false, has_live_squashfs: false, has_install_img: false, has_discinfo: false, boot_args: "", label: "", kernel_path: "", initrd_path: "", linux_cmd: "linuxefi", initrd_cmd: "initrdefi", has_repo: false }
+    let paths: Vec<str> = []
+    let dirs: Vec<str> = [root.clone()]
+    let i: u64 = 0
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        i += 1
+        for entry in std.sys.Fs.list(dir)? {
+            let path = "$dir/${entry.name}"
+            if entry.kind is .Dir {
+                dirs.push(path.clone())
+            } else {
+                paths.push(path.clone())
+                let lower = lower_slash(path)
+                if lower.ends_with("/casper/vmlinuz") {
+                    probe.has_casper_vmlinuz = true
+                }
+                if lower.ends_with(".squashfs") || lower.ends_with("/liveos/squashfs.img") || lower.ends_with("/liveos/rootfs.img") {
+                    probe.has_live_squashfs = true
+                }
+                if lower.ends_with("/images/install.img") || lower.ends_with("/liveos/install.img") {
+                    probe.has_install_img = true
+                }
+                if entry.name.lower() == ".discinfo" {
+                    probe.has_discinfo = true
+                }
+                if lower.contains("/repodata/") {
+                    probe.has_repo = true
+                }
+                if entry.name.lower() == "grub.cfg" {
+                    let text = try { std.sys.Fs.read_text(path)? } catch {
+                        std.Malformed { .. } => "",
+                        _ => ?,
+                    }
+                    for line in text.lines() {
+                        let toks = line.trim().split_whitespace()
+                        if toks.len() > 0 && (toks[0] == "linux" || toks[0] == "linuxefi") && probe.kernel_path.is_empty() {
+                            probe.linux_cmd = toks[0].clone()
+                            if toks.len() > 1 {
+                                probe.kernel_path = toks[1].clone()
+                            }
+                            let rest = ""
+                            let j: u64 = 2
+                            while j < toks.len() {
+                                if !rest.is_empty() {
+                                    rest.push(" ")
+                                }
+                                rest.push(toks[j].clone())
+                                j += 1
+                            }
+                            probe.boot_args = rest
+                        }
+                        if toks.len() > 1 && (toks[0] == "initrd" || toks[0] == "initrdefi") && probe.initrd_path.is_empty() {
+                            probe.initrd_cmd = toks[0].clone()
+                            probe.initrd_path = toks[1].clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if probe.kernel_path.is_empty() || probe.initrd_path.is_empty() {
+        for p in paths {
+            let lower = lower_slash(p)
+            let rel: view str = p[root.len()..]
+            if probe.kernel_path.is_empty() && lower.contains("vmlinuz") {
+                probe.kernel_path = rel.to_owned()
+            }
+            if probe.initrd_path.is_empty() && lower.contains("initrd") {
+                probe.initrd_path = rel.to_owned()
+            }
+        }
+    }
+    ProbeResult { probe, paths }
+}
+
+test "probe_tree reads grub.cfg boot args" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/iso/EFI/BOOT")?
+        std.sys.Fs.make_dir_all("/iso/LiveOS")?
+        std.sys.write_text("/iso/LiveOS/squashfs.img", "x")?
+        std.sys.write_text("/iso/EFI/BOOT/grub.cfg", "set timeout=5\nlinuxefi /images/pxeboot/vmlinuz root=live:CDLABEL=Fedora-WS-Live rd.live.image\ninitrdefi /images/pxeboot/initrd.img\n")?
+        let result = probe_tree("/iso")?
+        assert result.probe.has_live_squashfs
+        assert result.probe.boot_args.contains("rd.live.image")
+        assert result.probe.linux_cmd == "linuxefi"
+        assert result.probe.kernel_path == "/images/pxeboot/vmlinuz"
+        assert result.probe.initrd_cmd == "initrdefi"
+        assert result.probe.initrd_path == "/images/pxeboot/initrd.img"
+        assert classify(result.probe) == "fedora-live"
+    }
+}
