@@ -38,15 +38,72 @@ pub fn is_grub_cfg(path: str) -> bool {
     std.text.lower(iso_name(path)) == "grub.cfg"
 }
 
+/// `line` with the label after every `key` replaced by TUNIC_BOOT. A
+/// label is quoted, or ends at a space or `:`.
+priv fn relabel(line: str, key: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while line.find_sub_in(at, line.len(), key) is .Some(found) {
+        let start = found + key.len()
+        let quoted = start < line.len() && (line.byte(start) == '\'' || line.byte(start) == '"')
+        if quoted {
+            start += 1
+        }
+        let end = start
+        while end < line.len() {
+            let b = line.byte(end)
+            if quoted && b == line.byte(start - 1) {
+                break
+            }
+            if !quoted && (b == ' ' || b == '\t' || b == '\r' || b == ':') {
+                break
+            }
+            end += 1
+        }
+        let before: view str = line[at..start]
+        out.push(before)
+        out.push("TUNIC_BOOT")
+        at = end
+    }
+    let rest: view str = line[at..]
+    out.push(rest)
+    out
+}
+
+/// A GRUB config that finds its files on TUNIC_BOOT. Fedora and its
+/// relatives look for the ISO's own volume label, which the copy on
+/// the staging partition does not have.
+pub fn with_label(cfg: str) -> str {
+    let out = ""
+    let first = true
+    for line in cfg.split("\n") {
+        if !first {
+            out.push("\n")
+        }
+        first = false
+        let new = line.clone()
+        for key in ["root=live:CDLABEL=", "root=live:LABEL=", "inst.stage2=hd:LABEL=", "inst.repo=hd:LABEL=", "inst.ks=hd:LABEL="] {
+            new = relabel(new, key)
+        }
+        if line.trim().starts_with("search ") {
+            new = relabel(relabel(new, " -l "), " --label ")
+        }
+        out.push(new)
+    }
+    out
+}
+
 /// A GRUB config whose live entries load the whole system into RAM:
 /// `toram` for casper/live-boot, `rd.live.ram=1` for Fedora. Text
 /// without such entries comes back unchanged.
 pub fn with_toram(cfg: str) -> str {
     let out = ""
+    let first = true
     for line in cfg.split("\n") {
-        if !out.is_empty() || cfg.starts_with("\n") {
+        if !first {
             out.push("\n")
         }
+        first = false
         if line.contains("toram") || line.contains("rd.live.ram") {
             out.push(line)
         } else {
@@ -175,4 +232,10 @@ test "with_toram patches live entries once and keeps other lines" {
     let want = "set timeout=5\nlinux /casper/vmlinuz boot=casper toram quiet\nlinux /vmlinuz root=live:X rd.live.image rd.live.ram=1\n"
     assert with_toram(cfg) == want
     assert with_toram(want) == want
+}
+
+test "with_label points Fedora entries at the staging partition" {
+    let cfg = "search --no-floppy --set=root -l 'Fedora-S-dvd-x86_64-45'\nsearch --file --set=root /boot/0xc51564f6\nlinux /v inst.stage2=hd:LABEL=Fedora-S-dvd-x86_64-45 inst.ks=hd:LABEL=OLD:/ks.cfg quiet\nlinux /v root=live:CDLABEL=Fedora-WS-Live-45 rd.live.image\nlinux /casper/vmlinuz boot=casper\n"
+    let want = "search --no-floppy --set=root -l 'TUNIC_BOOT'\nsearch --file --set=root /boot/0xc51564f6\nlinux /v inst.stage2=hd:LABEL=TUNIC_BOOT inst.ks=hd:LABEL=TUNIC_BOOT:/ks.cfg quiet\nlinux /v root=live:CDLABEL=TUNIC_BOOT rd.live.image\nlinux /casper/vmlinuz boot=casper\n"
+    assert with_label(cfg) == want
 }

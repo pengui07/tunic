@@ -284,6 +284,7 @@ pub fn run_stage_dry(opts: StageOpts, want_mib: u64, label: str, iso_size: u64) 
     copy_args.push("<boot-mnt>/")
     tunic.tool.exec_planned(Planned { program: "rsync", args: copy_args }, true)?
     std.sys.Stdio.write_out("+ wimlib-imagex split <iso-mnt>/sources/install.wim <boot-mnt>/sources/install.swm 3800 (only if needed)\n")?
+    std.sys.Stdio.write_out("+ point ISO label lookups in <boot-mnt> grub.cfg files at TUNIC_BOOT\n")?
     if opts.toram {
         std.sys.Stdio.write_out("+ add toram / rd.live.ram=1 to the live entries in <boot-mnt> grub.cfg files\n")?
     }
@@ -408,18 +409,20 @@ pub fn stage_live(opts: StageOpts, want_mib: u64, label: str, iso_size: u64) -> 
                 return 1
             }
         }
-        let ram_cfgs: Vec<str> = []
-        if opts.toram {
-            for f in files {
-                if stage.is_grub_cfg(f.path) && stage.has_toram(stage.with_toram(read_cfg("${iso_mnt}${f.path}")?)) {
-                    ram_cfgs.push(f.path.clone())
+        let grub_cfgs: Vec<str> = []
+        let can_ram = false
+        for f in files {
+            if stage.is_grub_cfg(f.path) {
+                grub_cfgs.push(f.path.clone())
+                if opts.toram && stage.has_toram(stage.with_toram(read_cfg("${iso_mnt}${f.path}")?)) {
+                    can_ram = true
                 }
             }
-            if ram_cfgs.is_empty() {
-                std.sys.Stdio.eprintln("tunic stage: --toram: no boot entry in this ISO can load into RAM; nothing was changed\n")
-                cleanup_mounts(iso_mnt, boot_mnt)
-                return 1
-            }
+        }
+        if opts.toram && !can_ram {
+            std.sys.Stdio.eprintln("tunic stage: --toram: no boot entry in this ISO can load into RAM; nothing was changed\n")
+            cleanup_mounts(iso_mnt, boot_mnt)
+            return 1
         }
         let loader_rel = ""
         if !opts.efi.is_empty() {
@@ -501,9 +504,16 @@ pub fn stage_live(opts: StageOpts, want_mib: u64, label: str, iso_size: u64) -> 
             tunic.tool.exec_planned(Planned { program: "mkdir", args: ["-p", "${boot_mnt}${parent}"] }, false)?
             tunic.tool.exec_planned(stage.wim_split_plan_at(iso_mnt, boot_mnt, wim_rel), false)?
         }
-        for rel in ram_cfgs {
+        for rel in grub_cfgs {
             let path = "${boot_mnt}${rel}"
-            std.sys.write_text(path, stage.with_toram(read_cfg(path)?))?
+            let old = read_cfg(path)?
+            let new = stage.with_label(old)
+            if opts.toram {
+                new = stage.with_toram(new)
+            }
+            if new != old {
+                std.sys.write_text(path, new)?
+            }
         }
         let stamp = tunic.tool.capture(Planned { program: "date", args: ["-u", "+%Y-%m-%dT%H:%M:%SZ"] })?
         std.sys.write_text("${boot_mnt}/.tunic-swap", stage.marker_text(stage.iso_name(opts.iso), stamp.trim().clone(), loader_rel, wim_split, opts.toram))?

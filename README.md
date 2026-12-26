@@ -9,8 +9,17 @@ or BIOS changes.
 | **Linux** | Linux | `tunic stage` with a Linux ISO |
 | **Linux** | Windows | `tunic stage` with a Windows ISO (needs `rsync` and `wimlib-imagex`) |
 
-Needs a 64-bit UEFI/GPT machine. From Linux, you also need unallocated disk space for the ISO, or a
-btrfs root to shrink.
+Needs a 64-bit UEFI/GPT machine.
+
+From Linux, choose where `tunic stage` puts the installer:
+
+| Option | Use it when |
+| :-- | :-- |
+| `--create-on DISK` | The disk has unallocated space |
+| `--shrink-root` | It doesn't: this shrinks your btrfs root (LUKS works too), which must be the disk's last partition |
+| `--partition DEV` | You have a spare partition to **format** |
+
+Add `--toram` to erase the whole disk: the Linux installer then runs from memory, not the disk.
 
 > [!WARNING]
 > **Back up first.** Tunic changes partitions and bootloaders and can destroy data. This
@@ -25,7 +34,7 @@ Add `--dry-run` to preview without changing anything.
 ```bash
 sudo ./tunic list-space                                  # find free space
 sudo ./tunic stage distro.iso --create-on /dev/nvme0n1   # boot this ISO next
-sudo ./tunic stage distro.iso --shrink-root --toram      # no free space, erasing the disk
+sudo ./tunic stage distro.iso --shrink-root --toram      # or make room, and run from memory
 sudo ./tunic cleanup                                     # remove what stage added
 ```
 
