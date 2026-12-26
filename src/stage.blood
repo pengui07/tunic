@@ -33,11 +33,40 @@ pub fn needs_wim_split(files: Vec<FileEnt>) -> bool {
     false
 }
 
+/// True iff `path` is a GRUB config (any folder, any case).
+pub fn is_grub_cfg(path: str) -> bool {
+    std.text.lower(iso_name(path)) == "grub.cfg"
+}
+
+/// A GRUB config whose live entries load the whole system into RAM:
+/// `toram` for casper/live-boot, `rd.live.ram=1` for Fedora. Text
+/// without such entries comes back unchanged.
+pub fn with_toram(cfg: str) -> str {
+    let out = ""
+    for line in cfg.split("\n") {
+        if !out.is_empty() || cfg.starts_with("\n") {
+            out.push("\n")
+        }
+        if line.contains("toram") || line.contains("rd.live.ram") {
+            out.push(line)
+        } else {
+            out.push(line.replace("boot=casper", "boot=casper toram").replace("boot=live", "boot=live toram").replace("rd.live.image", "rd.live.image rd.live.ram=1"))
+        }
+    }
+    out
+}
+
+/// True iff `cfg` has a live entry that loads into RAM.
+pub fn has_toram(cfg: str) -> bool {
+    cfg.contains("toram") || cfg.contains("rd.live.ram=1")
+}
+
 /// The `.tunic-swap` marker file contents (tunic-swap.sh:625-630),
 /// with `wim_split=yes` or `wim_split=no` as sh writes them (sh:629).
-pub fn marker_text(iso_name: str, created_at: str, efi_loader: str, wim_split: bool) -> str {
+pub fn marker_text(iso_name: str, created_at: str, efi_loader: str, wim_split: bool, toram: bool) -> str {
     let split = if wim_split { "yes" } else { "no" }
-    "iso=${iso_name}\ncreated_at=${created_at}\nefi_loader=${efi_loader}\nwim_split=$split\n"
+    let ram = if toram { "yes" } else { "no" }
+    "iso=${iso_name}\ncreated_at=${created_at}\nefi_loader=${efi_loader}\nwim_split=$split\ntoram=$ram\n"
 }
 
 /// The exact rsync flags of the copy step (tunic-swap.sh:599,618).
@@ -139,4 +168,11 @@ test "protected_mountpoint recognises the protected list" {
     assert protected_mountpoint("/\n")
     assert !protected_mountpoint("/mnt/scratch\n")
     assert !protected_mountpoint("")
+}
+
+test "with_toram patches live entries once and keeps other lines" {
+    let cfg = "set timeout=5\nlinux /casper/vmlinuz boot=casper quiet\nlinux /vmlinuz root=live:X rd.live.image\n"
+    let want = "set timeout=5\nlinux /casper/vmlinuz boot=casper toram quiet\nlinux /vmlinuz root=live:X rd.live.image rd.live.ram=1\n"
+    assert with_toram(cfg) == want
+    assert with_toram(want) == want
 }

@@ -93,12 +93,6 @@ priv fn canned(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, 
             stdout: "0\n",
             stderr: "",
         }
-    } else if prog == "lsblk" && cmd.args.contains("PKNAME,PARTNUM") {
-        std.sys.Output {
-            status: .Code { code: 0 },
-            stdout: "sda 1\n",
-            stderr: "",
-        }
     } else if prog == "lsblk" && cmd.args.contains("-bno") {
         std.sys.Output {
             status: .Code { code: 0 },

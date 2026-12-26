@@ -9,7 +9,8 @@ or BIOS changes.
 | **Linux** | Linux | `tunic stage` with a Linux ISO |
 | **Linux** | Windows | `tunic stage` with a Windows ISO (needs `rsync` and `wimlib-imagex`) |
 
-Needs a 64-bit UEFI/GPT machine. From Linux, you also need unallocated disk space for the ISO.
+Needs a 64-bit UEFI/GPT machine. From Linux, you also need unallocated disk space for the ISO, or a
+btrfs root to shrink.
 
 > [!WARNING]
 > **Back up first.** Tunic changes partitions and bootloaders and can destroy data. This
@@ -24,6 +25,7 @@ Add `--dry-run` to preview without changing anything.
 ```bash
 sudo ./tunic list-space                                  # find free space
 sudo ./tunic stage distro.iso --create-on /dev/nvme0n1   # boot this ISO next
+sudo ./tunic stage distro.iso --shrink-root --toram      # no free space, erasing the disk
 sudo ./tunic cleanup                                     # remove what stage added
 ```
 

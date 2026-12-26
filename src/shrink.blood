@@ -1,0 +1,213 @@
+/// `stage --shrink-root`: make room for TUNIC_BOOT by shrinking the
+/// mounted btrfs (or btrfs-on-LUKS) root when it is the last
+/// partition on its disk.
+namespace tunic.shrink
+
+/// 512-byte sectors per MiB.
+const SECTORS: u64 = 2048
+
+/// A checked shrink of the root partition. Sizes are 512-byte sectors;
+/// `crypt` is empty when root is not on LUKS.
+pub struct ShrinkPlan {
+    disk: str,
+    part: str,
+    partnum: u64,
+    crypt: str,
+    fs_mib: u64,
+    crypt_sectors: u64,
+    part_sectors: u64,
+}
+
+/// MiB taken from the filesystem, the LUKS mapping and the partition.
+/// Each layer gives up less than the one inside it, so no layer is
+/// ever cut shorter than its contents.
+pub struct Cuts {
+    fs_mib: u64,
+    crypt_mib: u64,
+    part_mib: u64,
+}
+
+pub fn cuts_for(want_mib: u64) -> Cuts {
+    Cuts { fs_mib: want_mib + 512, crypt_mib: want_mib + 256, part_mib: want_mib + 64 }
+}
+
+/// The commands that carry out `plan`, innermost layer first.
+pub fn steps(plan: ShrinkPlan) -> Vec<tunic.Planned> {
+    let out: Vec<tunic.Planned> = [tunic.Planned { program: "btrfs", args: ["filesystem", "resize", "-${plan.fs_mib}M", "/"] }]
+    if !plan.crypt.is_empty() {
+        // cryptsetup may ask for the passphrase, so give it the terminal.
+        out.push(tunic.Planned { program: "sh", args: ["-c", "exec cryptsetup resize \"$$1\" --size \"$$2\" </dev/tty", "sh", plan.crypt.clone(), "${plan.crypt_sectors}"] })
+    }
+    out.push(tunic.Planned { program: "sh", args: ["-c", "echo \",$$1\" | sfdisk --no-reread -N \"$$2\" \"$$3\"", "sh", "${plan.part_sectors}", "${plan.partnum}", plan.disk.clone()] })
+    out.push(tunic.Planned { program: "resizepart", args: [plan.disk.clone(), "${plan.partnum}", "${plan.part_sectors}"] })
+    out
+}
+
+priv fn read(program: str, args: Vec<str>) -> str needs { tunic.tool.Tool } fails { std.sys.IoError } {
+    tunic.tool.capture_status(tunic.Planned { program: program.clone(), args: args.clone() })?.stdout.trim().clone()
+}
+
+priv fn number(text: str) -> u64 {
+    try { std.num.parse_u64(text.trim())? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow {} => 0,
+    }
+}
+
+priv fn block_number(kname: str, field: str) -> u64 needs { tunic.tool.Tool } fails { std.sys.IoError } {
+    number(read("cat", ["/sys/class/block/$kname/$field"])?)
+}
+
+priv fn refuse(why: str) -> Option<ShrinkPlan> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("tunic stage: --shrink-root: $why; nothing was changed\n")
+    .None
+}
+
+/// Check that root can be shrunk by enough for a `want_mib` partition.
+/// Changes nothing; prints the reason and returns `.None` when it can't.
+pub fn plan_root(want_mib: u64) -> Option<ShrinkPlan> needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError } {
+    for name in ["findmnt", "btrfs", "sfdisk", "resizepart"] {
+        if !tunic.have_command(name)? {
+            return refuse("required tool not found: $name")
+        }
+    }
+    let fstype = read("findmnt", ["-no", "FSTYPE", "/"])?
+    if fstype != "btrfs" {
+        return refuse("only a btrfs root is supported (found $fstype)")
+    }
+    let uuid = read("findmnt", ["-no", "UUID", "/"])?
+    if uuid.is_empty() || read("ls", ["/sys/fs/btrfs/$uuid/devices"])?.split_whitespace().len() != 1 {
+        return refuse("the root filesystem must be on exactly one device")
+    }
+    // -v leaves off the "[/subvolume]" suffix.
+    let source = read("findmnt", ["-vno", "SOURCE", "/"])?
+    let cuts = cuts_for(want_mib)
+    let need = cuts.fs_mib + 4096
+    let avail = number(read("df", ["-BM", "--output=avail", "/"])?.replace("Avail", "").replace("M", ""))
+    if avail < need {
+        return refuse("not enough free space in / ($avail MiB free, need $need MiB)")
+    }
+    let kind = read("lsblk", ["-dno", "TYPE", source.clone()])?
+    let part = source.clone()
+    let crypt = ""
+    let crypt_sectors: u64 = 0
+    if kind == "crypt" {
+        if !tunic.have_command("cryptsetup")? {
+            return refuse("required tool not found: cryptsetup")
+        }
+        if !source.starts_with("/dev/mapper/") {
+            return refuse("unexpected LUKS device $source")
+        }
+        crypt = tunic.stage.iso_name(source)
+        let dm = tunic.stage.iso_name(read("realpath", [source.clone()])?)
+        let below = read("ls", ["/sys/class/block/$dm/slaves"])?.split_whitespace()
+        if below.len() != 1 {
+            return refuse("could not find the partition under $source")
+        }
+        part = "/dev/${below[0]}"
+        let now = block_number(dm, "size")?
+        if now <= (cuts.crypt_mib + 1) * SECTORS {
+            return refuse("$source is too small to shrink")
+        }
+        crypt_sectors = now - cuts.crypt_mib * SECTORS
+    } else if kind != "part" {
+        return refuse("unsupported root device $source ($kind)")
+    }
+    let place = tunic.part_place(part)?
+    if place.partnum == 0 {
+        return refuse("could not find the disk for $part")
+    }
+    if read("lsblk", ["-dno", "PTTYPE", place.disk.clone()])? != "gpt" {
+        return refuse("${place.disk} is not a GPT disk")
+    }
+    // The sizes below are 512-byte sectors, which is also what sfdisk
+    // must count in.
+    if block_number(tunic.stage.iso_name(place.disk), "queue/logical_block_size")? != 512 {
+        return refuse("${place.disk} does not use 512-byte sectors")
+    }
+    let kname = tunic.stage.iso_name(part)
+    let start = block_number(kname, "start")?
+    for line in read("lsblk", ["-lno", "NAME,TYPE", place.disk.clone()])?.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() == 2 && fields[1] == "part" && block_number(fields[0], "start")? > start {
+            return refuse("$part is not the last partition on ${place.disk}")
+        }
+    }
+    let size = block_number(kname, "size")?
+    if start == 0 || size <= (cuts.part_mib + 1) * SECTORS {
+        return refuse("could not work out a new size for $part")
+    }
+    .Some(ShrinkPlan {
+        disk: place.disk.clone(),
+        part,
+        partnum: place.partnum,
+        crypt,
+        fs_mib: cuts.fs_mib,
+        crypt_sectors,
+        part_sectors: size - cuts.part_mib * SECTORS,
+    })
+}
+
+/// Carry out `plan`. Until the partition table is touched, a failure
+/// grows the filesystem back; after that it must stay small, because
+/// the kernel may still see the old partition size.
+pub fn run(plan: ShrinkPlan) -> bool needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError } {
+    let shrunk = false
+    for step in steps(plan) {
+        let table = step.program == "resizepart" || step.args.contains("${plan.part_sectors}")
+        let why = try {
+            tunic.tool.exec_planned(step.clone(), false)?
+            ""
+        } catch {
+            std.sys.Nonzero { output } => "failed: ${output.stderr.trim()}",
+            std.sys.IoError { path, kind } => "could not run $path ($kind)",
+        }
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("tunic stage: ${step.program} $why\n")
+            if table {
+                std.sys.Stdio.eprintln("Your files are intact, but the filesystem on / is now smaller. Do not grow it back until you have rebooted and checked the size of ${plan.part}.\n")
+            } else if shrunk {
+                let _ = tunic.tool.capture_status(tunic.Planned { program: "btrfs", args: ["filesystem", "resize", "max", "/"] })?
+                std.sys.Stdio.eprintln("The filesystem on / was grown back; the partition was not changed.\n")
+            }
+            return false
+        }
+        shrunk = true
+    }
+    let _ = tunic.tool.capture_status(tunic.Planned { program: "udevadm", args: ["settle"] })?
+    true
+}
+
+test "each layer keeps room for the one inside it" {
+    let cuts = cuts_for(4000)
+    assert cuts.fs_mib > cuts.crypt_mib && cuts.crypt_mib > cuts.part_mib && cuts.part_mib > 4000
+    let plan = ShrinkPlan { disk: "/dev/nvme0n1", part: "/dev/nvme0n1p3", partnum: 3, crypt: "luks-1", fs_mib: 4512, crypt_sectors: 900, part_sectors: 1000 }
+    let order = steps(plan)
+    assert order.len() == 4
+    assert order[0].args[2] == "-4512M"
+    assert order[1].args == ["-c", "exec cryptsetup resize \"$$1\" --size \"$$2\" </dev/tty", "sh", "luks-1", "900"]
+    assert order[2].args[3] == "1000"
+    assert order[3].args == ["/dev/nvme0n1", "3", "1000"]
+}
+
+/// Every command works except the LUKS step.
+priv layer LuksFails: tunic.tool.Tool {
+    fn run(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } {
+        if cmd.program == "sh" {
+            fail std.sys.Nonzero { output: std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "bad passphrase" } }
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+}
+
+test "a failed LUKS step grows the filesystem back and stops" {
+    let plan = ShrinkPlan { disk: "/dev/sda", part: "/dev/sda3", partnum: 3, crypt: "luks-1", fs_mib: 4512, crypt_sectors: 900, part_sectors: 1000 }
+    provide { LuksFails, std.sys.Stdio.Capture } {
+        assert !run(plan)?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("the partition was not changed")
+    }
+}
