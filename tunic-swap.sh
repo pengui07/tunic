@@ -76,6 +76,11 @@ Commands:
 Options for 'stage':
   --partition <dev>   Use an existing partition (will be formatted as FAT32)
   --create-on <disk>  Create a new FAT32 partition in free space on <disk>
+  --shrink-root       Online-shrink a mounted btrfs (or btrfs-on-LUKS) root
+                      partition if it is the last partition on the disk to
+                      make room for TUNIC_BOOT
+  --toram             Inject toram / rd.live.ram=1 into staged grub.cfg so the
+                      live OS runs from RAM (needed for a complete disk wipe)
   --size <MiB>        Partition size when using --create-on (default: ISO + ${OVERHEAD_MIB} MiB)
   --label <name>      UEFI boot entry label (default: "${DEFAULT_BOOT_PREFIX} (<iso>)")
   --efi <path>        Override EFI loader path inside the ISO (e.g. /EFI/BOOT/BOOTX64.EFI)
@@ -142,9 +147,10 @@ is_protected_mount() {
 # Return "parent_disk_path part_number", e.g. "/dev/nvme0n1 5"
 get_disk_and_partnum() {
     local part="$1"
-    local pkname partnum
-    pkname="$(lsblk -no PKNAME "$part" | head -n1 | tr -d '[:space:]')"
-    partnum="$(lsblk -no PARTNUM "$part" | head -n1 | tr -d '[:space:]')"
+    local kname pkname partnum
+    kname="$(basename "$(realpath "$part")")"
+    pkname="$(lsblk -dno PKNAME "$part" | head -n1 | tr -d '[:space:]')"
+    partnum="$(cat "/sys/class/block/${kname}/partition" 2>/dev/null | tr -d '[:space:]' || true)"
     [[ -n "$pkname" && -n "$partnum" ]] || die "Could not determine parent disk/partition number for $part"
     printf '/dev/%s %s\n' "$pkname" "$partnum"
 }
@@ -416,6 +422,137 @@ Install it first:
     done <<< "$big_files"
 }
 
+# Inject toram / rd.live.ram=1 into staged GRUB configs so the live OS runs
+# purely from RAM and releases TUNIC_BOOT (required for a full disk wipe).
+patch_grub_toram() {
+    local boot_root="$1"
+    local patched=0
+    local cfg
+
+    while IFS= read -r cfg; do
+        [[ -z "$cfg" ]] && continue
+        local changed=0
+        if grep -q 'boot=casper' "$cfg" && ! grep -q 'toram' "$cfg"; then
+            sed -i 's/boot=casper/boot=casper toram/g' "$cfg"
+            changed=1
+        fi
+        if grep -q 'boot=live' "$cfg" && ! grep -q 'toram' "$cfg"; then
+            sed -i 's/boot=live/boot=live toram/g' "$cfg"
+            changed=1
+        fi
+        if grep -q 'rd\.live\.image' "$cfg" && ! grep -q 'rd\.live\.ram=1' "$cfg"; then
+            sed -i 's/rd\.live\.image/rd.live.image rd.live.ram=1/g' "$cfg"
+            changed=1
+        fi
+        if [[ "$changed" -eq 1 ]]; then
+            info "Patched ${cfg#"$boot_root"} with toram."
+            patched=1
+        fi
+    done < <(find "$boot_root" -maxdepth 4 -iname 'grub.cfg' -type f 2>/dev/null)
+
+    if [[ "$patched" -eq 0 ]]; then
+        warn "No matching boot=casper / boot=live / rd.live.image entries found to patch with toram."
+    fi
+}
+
+# Online-shrink a mounted btrfs (or btrfs-on-LUKS) root partition when it is
+# the last partition on its GPT disk, freeing >= req_mib MiB at the end.
+# Outputs the parent disk path (e.g. /dev/nvme0n1) to stdout on success? No,
+# sets global SHRUNK_DISK so info logs don't mix with return values.
+SHRUNK_DISK=""
+shrink_btrfs_root() {
+    local req_mib="$1"
+    local dry_run="$2"
+    local assume_yes="$3"
+
+    require_cmd findmnt
+    require_cmd btrfs
+    require_cmd sfdisk
+    require_cmd resizepart
+    require_cmd blockdev
+
+    local root_src fstype
+    root_src="$(findmnt -no SOURCE / | sed 's/\[.*\]$//')"
+    fstype="$(findmnt -no FSTYPE /)"
+    [[ "$fstype" == "btrfs" ]] || die "--shrink-root currently supports btrfs root filesystems only (found: $fstype)."
+
+    local avail_mib
+    avail_mib="$(df -BM --output=avail / | tail -n1 | tr -dc '0-9')"
+    local fs_shrink_mib=$(( req_mib + 512 ))
+    local crypt_shrink_mib=$(( req_mib + 256 ))
+    local part_shrink_mib=$(( req_mib + 64 ))
+
+    (( avail_mib >= fs_shrink_mib + 4096 )) || die "Not enough free space in / (${avail_mib} MiB available; need at least $(( fs_shrink_mib + 4096 )) MiB)."
+
+    local dev_type is_luks=0 crypt_name="" dm_kname="" part_dev=""
+    dev_type="$(lsblk -no TYPE "$root_src" | head -n1 | tr -d '[:space:]')"
+    if [[ "$dev_type" == "crypt" ]]; then
+        require_cmd cryptsetup
+        is_luks=1
+        crypt_name="$(basename "$root_src")"
+        dm_kname="$(basename "$(realpath "$root_src")")"
+        local pk
+        pk="$(ls "/sys/class/block/${dm_kname}/slaves/" 2>/dev/null | head -n1 | tr -d '[:space:]')"
+        [[ -n "$pk" ]] || die "Could not determine underlying partition for LUKS device $root_src"
+        part_dev="/dev/$pk"
+    elif [[ "$dev_type" == "part" ]]; then
+        part_dev="$root_src"
+    else
+        die "Unsupported root block device type: $dev_type ($root_src)"
+    fi
+
+    read -r disk partnum <<< "$(get_disk_and_partnum "$part_dev")"
+    local part_kname="${part_dev#/dev/}"
+
+    # Verify this partition is the last partition on the disk (highest start sector)
+    local cur_start cur_sectors max_start
+    cur_start="$(cat "/sys/class/block/${part_kname}/start")"
+    cur_sectors="$(cat "/sys/class/block/${part_kname}/size")"
+    max_start="$(lsblk -lno NAME,TYPE "$disk" | awk '$2=="part"{print $1}' | while read -r p; do cat "/sys/class/block/${p}/start"; done | sort -n | tail -n1)"
+    [[ "$cur_start" == "$max_start" ]] || die "$part_dev is not the last partition on $disk; cannot safely shrink its tail."
+
+    local new_part_sectors=$(( cur_sectors - part_shrink_mib * 2048 ))
+    (( new_part_sectors > 2048 )) || die "Computed new partition size is invalid."
+
+    local cur_crypt_sectors="" new_crypt_sectors=""
+    if [[ "$is_luks" -eq 1 ]]; then
+        cur_crypt_sectors="$(cat "/sys/class/block/${dm_kname}/size")"
+        new_crypt_sectors=$(( cur_crypt_sectors - crypt_shrink_mib * 2048 ))
+        (( new_crypt_sectors > 2048 )) || die "Computed new LUKS size is invalid."
+    fi
+
+    info "Online-shrink plan for $part_dev (disk $disk, partition #$partnum):"
+    info "  1. btrfs filesystem resize -${fs_shrink_mib}M /"
+    if [[ "$is_luks" -eq 1 ]]; then
+        info "  2. cryptsetup resize $crypt_name --size $new_crypt_sectors"
+    fi
+    info "  3. Shrink GPT partition #$partnum on $disk to $new_part_sectors sectors (frees ~${part_shrink_mib} MiB)"
+
+    if [[ "$dry_run" -eq 1 ]]; then
+        SHRUNK_DISK="$disk"
+        return 0
+    fi
+
+    confirm "Online-shrink root filesystem and partition $part_dev by ~${part_shrink_mib} MiB?" "$assume_yes" || { info "Aborted."; exit 0; }
+
+    info "Shrinking btrfs filesystem on / by ${fs_shrink_mib} MiB..."
+    btrfs filesystem resize "-${fs_shrink_mib}M" /
+
+    if [[ "$is_luks" -eq 1 ]]; then
+        info "Shrinking LUKS mapping $crypt_name to ${new_crypt_sectors} sectors..."
+        cryptsetup resize "$crypt_name" --size "$new_crypt_sectors"
+    fi
+
+    info "Updating GPT partition #$partnum size on $disk..."
+    printf ',%s\n' "$new_part_sectors" | sfdisk --no-reread -N "$partnum" "$disk" >/dev/null
+    info "Notifying kernel of new partition size..."
+    resizepart "$disk" "$partnum" "$new_part_sectors"
+    udevadm settle 2>/dev/null || sleep 1
+
+    SHRUNK_DISK="$disk"
+    info "Freed ~${part_shrink_mib} MiB at the end of $disk."
+}
+
 cmd_stage() {
     local iso_path=""
     local target_part=""
@@ -427,11 +564,15 @@ cmd_stage() {
     local do_reboot=1
     local dry_run=0
     local assume_yes=0
+    local shrink_root=0
+    local use_toram=0
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --partition)   target_part="$2"; shift 2 ;;
             --create-on)   create_disk="$2"; shift 2 ;;
+            --shrink-root) shrink_root=1; shift ;;
+            --toram)       use_toram=1; shift ;;
             --size)        requested_size="$2"; shift 2 ;;
             --label)       boot_label="$2"; shift 2 ;;
             --efi)         efi_override="$2"; shift 2 ;;
@@ -490,11 +631,17 @@ cmd_stage() {
     local create_new=0
     local gap_start="" gap_end=""
 
-    if [[ -n "$target_part" && -n "$create_disk" ]]; then
-        die "Specify only one of --partition or --create-on."
+    if [[ -n "$target_part" && ( -n "$create_disk" || "$shrink_root" -eq 1 ) ]]; then
+        die "Specify only one of --partition or --create-on/--shrink-root."
     fi
 
-    if [[ -n "$target_part" ]]; then
+    if [[ "$shrink_root" -eq 1 ]]; then
+        create_new=1
+        if [[ "$dry_run" -eq 1 ]]; then
+            shrink_btrfs_root "$req_mib" 1 "$assume_yes"
+            create_disk="$SHRUNK_DISK"
+        fi
+    elif [[ -n "$target_part" ]]; then
         [[ -b "$target_part" ]] || die "Not a block device: $target_part"
         is_protected_mount "$target_part" && die "$target_part is mounted on a critical system path; refusing to use."
         local p_mib
@@ -505,7 +652,7 @@ cmd_stage() {
         [[ -b "$create_disk" ]] || die "Not a block device: $create_disk"
         require_cmd parted
         local gap
-        gap="$(find_free_gap "$create_disk" "$req_mib")" || die "No unallocated GPT free space >= ${req_mib} MiB found on $create_disk. Run 'list-space' to inspect."
+        gap="$(find_free_gap "$create_disk" "$req_mib")" || die "No unallocated GPT free space >= ${req_mib} MiB found on $create_disk. Run 'list-space' or pass --shrink-root."
         read -r gap_start gap_end _ <<< "$gap"
         local part_end=$(( gap_start + req_mib ))
         (( part_end > gap_end )) && part_end="$gap_end"
@@ -524,10 +671,10 @@ cmd_stage() {
                 target_part="$existing"
                 info "Found existing ${DEFAULT_PART_LABEL} partition: $target_part (${p_mib} MiB) — will re-format and reuse."
             else
-                die "Existing ${DEFAULT_PART_LABEL} ($existing) is only ${p_mib} MiB, too small for ISO (${iso_mib} MiB). Delete it with 'cleanup' or pass --partition/--create-on."
+                die "Existing ${DEFAULT_PART_LABEL} ($existing) is only ${p_mib} MiB, too small for ISO (${iso_mib} MiB). Delete it with 'cleanup' or pass --partition/--create-on/--shrink-root."
             fi
         else
-            err "No existing ${DEFAULT_PART_LABEL} partition found, and neither --partition nor --create-on was given."
+            err "No existing ${DEFAULT_PART_LABEL} partition found, and neither --partition, --create-on, nor --shrink-root was given."
             err "Run 'sudo ./tunic-swap.sh list-space' to check unallocated GPT free space."
             exit 1
         fi
@@ -536,19 +683,20 @@ cmd_stage() {
     if [[ "$dry_run" -eq 1 ]]; then
         info "[dry-run] Would mount ISO at temporary directory and verify FAT32 4 GiB file limit."
         if [[ "$create_new" -eq 1 ]]; then
-            info "[dry-run] Would run: parted -s $create_disk mkpart $DEFAULT_PART_LABEL fat32 ${gap_start}MiB ${gap_end}MiB"
+            info "[dry-run] Would create a new ${req_mib} MiB FAT32 partition ($DEFAULT_PART_LABEL) on ${create_disk:-<root-disk>}."
         fi
         info "[dry-run] Would format target partition as FAT32 with label $DEFAULT_PART_LABEL"
         info "[dry-run] Would copy ISO contents and write /$MARKER_FILE"
+        [[ "$use_toram" -eq 1 ]] && info "[dry-run] Would patch grub.cfg with toram / rd.live.ram=1"
         info "[dry-run] Would auto-detect EFI loader (override: ${efi_override:-auto})"
         remove_tunic_boot_entries 1
         info "[dry-run] Would create efibootmgr entry '$boot_label'$( [[ $set_bootnext -eq 1 ]] && echo ' and set BootNext' )"
         exit 0
     fi
 
-    if [[ "$create_new" -eq 1 ]]; then
+    if [[ "$create_new" -eq 1 && "$shrink_root" -eq 0 ]]; then
         confirm "Create a new FAT32 partition (${gap_start}MiB..${gap_end}MiB) on $create_disk?" "$assume_yes" || { info "Aborted."; exit 0; }
-    else
+    elif [[ "$create_new" -eq 0 ]]; then
         confirm "Format $target_part as FAT32 (${DEFAULT_PART_LABEL}) and ERASE all data on it?" "$assume_yes" || { info "Aborted."; exit 0; }
     fi
 
@@ -563,6 +711,19 @@ cmd_stage() {
     local efi_rel
     efi_rel="$(detect_efi_loader "$ISO_MNT" "$efi_override")" || die "No UEFI x86_64 bootloader (.efi) found in ISO. Use --efi <path> to specify one manually."
     info "Detected UEFI bootloader: $efi_rel"
+
+    # 1b. If --shrink-root was requested, shrink root now that ISO is validated
+    if [[ "$shrink_root" -eq 1 ]]; then
+        require_cmd parted
+        shrink_btrfs_root "$req_mib" 0 "$assume_yes"
+        create_disk="$SHRUNK_DISK"
+        local gap
+        gap="$(find_free_gap "$create_disk" "$req_mib")" || die "Expected >= ${req_mib} MiB free space on $create_disk after shrinking, but none found."
+        read -r gap_start gap_end _ <<< "$gap"
+        local part_end=$(( gap_start + req_mib ))
+        (( part_end > gap_end )) && part_end="$gap_end"
+        gap_end="$part_end"
+    fi
 
     # 2. Create partition if requested
     if [[ "$create_new" -eq 1 ]]; then
@@ -621,12 +782,17 @@ cmd_stage() {
         fi
     fi
 
+    if [[ "$use_toram" -eq 1 ]]; then
+        patch_grub_toram "$BOOT_MNT"
+    fi
+
     # Write safety marker for cleanup command
     cat > "$BOOT_MNT/$MARKER_FILE" <<EOF
 iso=$iso_base
 created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 efi_loader=$efi_rel
 wim_split=$( [[ -n "$SPLIT_WIM_REL" ]] && echo yes || echo no )
+toram=$( [[ "$use_toram" -eq 1 ]] && echo yes || echo no )
 EOF
 
     sync
