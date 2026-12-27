@@ -12,45 +12,47 @@ pub fn expand(tpl: str, values: Map<str, str>) -> str {
     out
 }
 
-/// The Fedora kickstart partitioning commands for `mode`.
-/// Mirrors `Build-FedoraKickstart` in `tunic.ps1` (lines 1047-1063)
-/// verbatim, including the trailing newline the PowerShell
-/// here-strings carry for `full` and `dual` (the `custom` comment
-/// has none).
-pub fn kickstart_partition_cmds(mode: str, disk: str) -> str {
-    if mode == "full" {
-        "clearpart --all --initlabel\nautopart --type=btrfs\n"
-    } else if mode == "dual" {
-        "clearpart --none\npart /boot --fstype=\"ext4\" --size=1024 --ondisk=$disk\npart btrfs.1 --fstype=\"btrfs\" --size=1 --grow --ondisk=$disk\nbtrfs none --label=fedora btrfs.1\nbtrfs /     --subvol --name=root  fedora\nbtrfs /home --subvol --name=home  fedora\n"
+/// The Fedora kickstart partitioning commands for `mode`. For `full`
+/// and `dual` they come from `kickstart_pre_script`, which knows the
+/// disk: a bare `clearpart --all` erases every disk in the PC, and a
+/// Linux disk name can't be told from the Windows disk number.
+pub fn kickstart_partition_cmds(mode: str) -> str {
+    if mode == "full" || mode == "dual" {
+        "%include /tmp/tunic-part.cfg\n"
     } else {
         "# Interactive partitioning in Anaconda"
     }
 }
 
-/// The Linux disk name for disk `index`.
-/// The PowerShell original (`tunic.ps1` line 1045) hardcodes
-/// `nvme0n1` for NVMe disks and uses `sd` plus `char(97 + Number)`
-/// otherwise. This version generalizes the NVMe name to
-/// `nvme<index>n1` so the index is honored for both kinds.
-pub fn linux_disk_name(is_nvme: bool, index: u64) -> str {
-    if is_nvme {
-        "nvme${index}n1"
-    } else {
-        let letter = std.text.from_scalar((97 + index).to_u32())
-        "sd$letter"
+/// The `%pre` section for `mode`; `custom` has none. It limits the
+/// installer to the disk holding TUNIC_BOOT, which Tunic creates on the
+/// Windows disk. Linux may number disks differently from Windows, so a
+/// name guessed from the Windows index could mean the wrong one. The
+/// install stops, and says why on screen, unless exactly one such disk
+/// is found. `dual` also shares the EFI partition Windows boots from.
+pub fn kickstart_pre_script(mode: str) -> str {
+    if mode != "full" && mode != "dual" {
+        return ""
     }
+    let find = "%pre --erroronfail\nstop() {\n    exec </dev/tty6 >/dev/tty6 2>&1\n    chvt 6\n    printf '\\033c\\n  Tunic stopped before changing any disk.\\n\\n  %s\\n\\n  Press Enter to restart.\\n' \"@1\"\n    read -r _\n    reboot -f\n    exit 1\n}\nparts=@(blkid -t LABEL=TUNIC_BOOT -o device)\nset -- @parts\nif [ @# -ne 1 ]; then\n    stop \"Expected one TUNIC_BOOT partition, found @#.\"\nfi\ndisk=@(lsblk -dno PKNAME \"@1\")\nif [ -z \"@disk\" ]; then\n    stop \"No disk found for @1.\"\nfi\n"
+    let esp = "set -- @(lsblk -nrpo PATH,PARTTYPE \"/dev/@disk\" | grep -i c12a7328-f81f-11d2-ba4b-00a0c93ec93b | cut -d' ' -f1)\nif [ @# -ne 1 ]; then\n    stop \"Expected one EFI system partition on @disk, found @#.\"\nfi\n"
+    let full = "cat > /tmp/tunic-part.cfg <<EOF\nignoredisk --only-use=@disk\nclearpart --all --initlabel --drives=@disk\nautopart --type=btrfs\nEOF\n"
+    let dual = "cat > /tmp/tunic-part.cfg <<EOF\nignoredisk --only-use=@disk\nclearpart --none\npart /boot/efi --fstype=\"efi\" --noformat --onpart=@1\npart /boot --fstype=\"ext4\" --size=1024 --ondisk=@disk\npart btrfs.1 --fstype=\"btrfs\" --size=1 --grow --ondisk=@disk\nbtrfs none --label=fedora btrfs.1\nbtrfs /     --subvol --name=root  LABEL=fedora\nbtrfs /home --subvol --name=home  LABEL=fedora\nEOF\n"
+    let script = if mode == "full" { "$find$full%end\n" } else { "$find$esp$dual%end\n" }
+    // `@` stands for the shell's `$`, which Blood would interpolate.
+    script.replace("@", std.text.from_scalar(36))
 }
 
 /// Placeholder values for `files/grub.fedora.cfg`, mirroring
 /// `Build-FedoraGrubCfg` in `tunic.ps1` (lines 1081-1119): titles
 /// and kernel arguments per family, RAM-load primary entry only
 /// for full-disk installs with enough RAM.
-pub fn fedora_grub_values(family: str, is_full: bool, enough_ram: bool, has_repo: bool, linux_cmd: str, initrd_cmd: str, kernel_path: str, initrd_path: str) -> Map<str, str> {
+pub fn fedora_grub_values(family: str, mode: str, enough_ram: bool, has_repo: bool, linux_cmd: str, initrd_cmd: str, kernel_path: str, initrd_path: str) -> Map<str, str> {
     let values: Map<str, str> = Map.new()
     if family == "fedora-live" {
         let primary_title = "Start Fedora Live Installer (Tunic)"
         let primary_args = "root=live:LABEL=TUNIC_BOOT rd.live.image quiet rhgb"
-        if is_full && enough_ram {
+        if mode == "full" && enough_ram {
             primary_title = "Start Fedora Live Installer (Loaded to RAM)"
             primary_args = "root=live:LABEL=TUNIC_BOOT rd.live.image rd.live.ram=1 quiet rhgb"
         }
@@ -62,10 +64,13 @@ pub fn fedora_grub_values(family: str, is_full: bool, enough_ram: bool, has_repo
         values.insert("NOMODESET_ARGS", "root=live:LABEL=TUNIC_BOOT rd.live.image nomodeset")
     } else {
         let repo_arg = if has_repo { " inst.repo=hd:LABEL=TUNIC_BOOT" } else { "" }
-        values.insert("PRIMARY_TITLE", "Start Fedora Installer (Interactive)")
-        values.insert("PRIMARY_ARGS", "inst.stage2=hd:LABEL=TUNIC_BOOT${repo_arg} quiet")
-        values.insert("ALT_TITLE", "Start Fedora Installer (Automated Kickstart)")
-        values.insert("ALT_ARGS", "inst.stage2=hd:LABEL=TUNIC_BOOT${repo_arg} inst.ks=hd:LABEL=TUNIC_BOOT:/ks.cfg quiet")
+        // The first entry starts by itself. Unless the user chose to partition by hand, that is the
+        // install set up in Windows.
+        let (auto, manual) = if mode != "custom" { ("PRIMARY", "ALT") } else { ("ALT", "PRIMARY") }
+        values.insert("${manual}_TITLE", "Start Fedora Installer (Interactive)")
+        values.insert("${manual}_ARGS", "inst.stage2=hd:LABEL=TUNIC_BOOT${repo_arg} quiet")
+        values.insert("${auto}_TITLE", "Start Fedora Installer (Automated Kickstart)")
+        values.insert("${auto}_ARGS", "inst.stage2=hd:LABEL=TUNIC_BOOT${repo_arg} inst.ks=hd:LABEL=TUNIC_BOOT:/ks.cfg quiet")
         values.insert("NOMODESET_TITLE", "Start Fedora Installer (Basic Graphics / nomodeset)")
         values.insert("NOMODESET_ARGS", "inst.stage2=hd:LABEL=TUNIC_BOOT${repo_arg} inst.xdriver=vesa nomodeset")
     }
@@ -99,10 +104,11 @@ pub fn preseed_user_lines(fullname: str, username: str, password: str) -> str {
 /// Placeholder values for `files/preseed.cfg` (Ubuntu/Mint casper
 /// path). The mode-dependent lines mirror the conditionals the
 /// PowerShell template carried inline (preseed.cfg original
-/// lines 23-30, 38).
-pub fn preseed_values(mode: str, disk: str, locale: str, language: str, country: str, timezone: str, fullname: str, username: str, password: str, hostname: str) -> Map<str, str> {
+/// lines 23-30, 38). `windows_partuuid` is how the installer finds the
+/// Windows disk, whatever Linux calls it.
+pub fn preseed_values(mode: str, windows_partuuid: str, locale: str, language: str, country: str, timezone: str, fullname: str, username: str, password: str, hostname: str) -> Map<str, str> {
     let values: Map<str, str> = Map.new()
-    values.insert("DISK", disk.clone())
+    values.insert("WINDOWS_PARTUUID", windows_partuuid.clone())
     values.insert("INIT_AUTO_LINE", if mode == "dual" {
         "d-i partman-auto/init_automatically_partition select biggest_free"
     } else if mode == "full" {
@@ -126,18 +132,46 @@ pub fn preseed_values(mode: str, disk: str, locale: str, language: str, country:
     values
 }
 
-test "kickstart dual mode clears nothing" {
-    assert kickstart_partition_cmds("dual", "sda").contains("clearpart --none")
+test "kickstart dual mode clears nothing and only uses the TUNIC_BOOT disk" {
+    assert !kickstart_partition_cmds("dual").contains("disk=")
+    let pre = kickstart_pre_script("dual")
+    assert pre.contains("clearpart --none")
+    assert !pre.contains("clearpart --all")
+    assert pre.contains("ignoredisk --only-use=")
+    assert pre.contains("LABEL=TUNIC_BOOT")
+    for line in pre.lines() {
+        if line.contains("/boot/efi") {
+            assert line.contains("--noformat")
+        }
+    }
+}
+
+test "kickstart full mode only erases the TUNIC_BOOT disk" {
+    assert !kickstart_partition_cmds("full").contains("clearpart")
+    let pre = kickstart_pre_script("full")
+    for line in pre.lines() {
+        if line.contains("clearpart") {
+            assert line.contains("--drives=")
+        }
+    }
+    assert pre.contains("ignoredisk --only-use=")
+    assert pre.contains("LABEL=TUNIC_BOOT")
+    assert kickstart_pre_script("custom") == ""
+}
+
+test "the kickstart starts by itself unless partitioning is by hand" {
+    for mode in ["full", "dual"] {
+        let auto = fedora_grub_values("fedora-installer", mode, true, false, "linux", "initrd", "/k", "/i")
+        assert (auto.lookup("PRIMARY_ARGS") ?? "").contains("inst.ks=")
+        assert !(auto.lookup("ALT_ARGS") ?? "").contains("inst.ks=")
+    }
+    let custom = fedora_grub_values("fedora-installer", "custom", true, false, "linux", "initrd", "/k", "/i")
+    assert !(custom.lookup("PRIMARY_ARGS") ?? "").contains("inst.ks=")
+    assert (custom.lookup("ALT_ARGS") ?? "").contains("inst.ks=")
 }
 
 test "preseed dual mode only uses free space" {
-    let dual = preseed_values("dual", "/dev/sda", "en_US", "en", "us", "Etc/UTC", "Bob", "bob", "", "host")
+    let dual = preseed_values("dual", "a1b2c3d4-1111-2222-3333-444455556666", "en_US", "en", "us", "Etc/UTC", "Bob", "bob", "", "host")
     assert (dual.lookup("INIT_AUTO_LINE") ?? "").contains("biggest_free")
     assert (dual.lookup("METHOD_LINE") ?? "") == ""
-}
-
-test "linux disk names follow the index" {
-    assert linux_disk_name(true, 0) == "nvme0n1"
-    assert linux_disk_name(false, 0) == "sda"
-    assert linux_disk_name(false, 1) == "sdb"
 }
