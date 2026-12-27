@@ -1787,7 +1787,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.T
                             gui.GuiMsg.ModeFull => { s.mode = 1; s.armed = false; s.status = "" }
                             gui.GuiMsg.ModeCustom => { s.mode = 2; s.armed = false; s.status = "" }
                             gui.GuiMsg.IsoChanged(v) => { s.iso = v; s.armed = false; s.status = "" }
-                            gui.GuiMsg.GbChanged(v) => { s.linux_gb = v; s.armed = false; s.status = "" }
+                            gui.GuiMsg.GbChanged(v) => {
+                                s.armed = false
+                                s.status = ""
+                                gui.set_linux_gb(mut s, v)
+                                // Measuring blocks the window for a moment, so do it once, when needed.
+                                if !s.gb_measured {
+                                    s.gb_measured = true
+                                    cmds.after(std.time.millis(300), gui.GuiMsg.MeasureMax)
+                                }
+                            }
+                            gui.GuiMsg.MeasureMax => {
+                                s.max_gb = gui.measure_max_gb()
+                                gui.set_linux_gb(mut s, s.linux_gb.clone())
+                            }
                             gui.GuiMsg.ToggleAgree => s.agree = !s.agree
                             gui.GuiMsg.QuitClicked => cmds.quit()
                             gui.GuiMsg.FindClicked => {
