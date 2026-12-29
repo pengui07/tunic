@@ -14,6 +14,9 @@ pub struct GuiState {
     found: Vec<str> = [],
     found_text: str = "",
     status: str = "",
+    /// Largest Linux size that fits, once measured; .None if unknown.
+    max_gb: Option<u64> = .None,
+    gb_measured: bool = false,
 }
 
 pub enum GuiMsg {
@@ -22,6 +25,7 @@ pub enum GuiMsg {
     ModeCustom,
     IsoChanged(str),
     GbChanged(str),
+    MeasureMax,
     ToggleAgree,
     InstallClicked,
     RunInstall,
@@ -90,6 +94,51 @@ fn iso_msg(move s: str) -> GuiMsg {
 
 fn gb_msg(move s: str) -> GuiMsg {
     GuiMsg.GbChanged(s)
+}
+
+/// The largest Linux size, in GB, that shrinking Windows allows: the
+/// limit the installer enforces. .None if it cannot be measured.
+pub fn measure_max_gb() -> Option<u64> needs { tunic.tool.Tool, std.sys.Env } {
+    let script = tunic.windows.disk_info_script(tunic.win_letter())
+    try {
+        let info = tunic.windows.parse_disk_info(tunic.tool.capture(tunic.windows.power_shell(script))?)
+        if info.disk_size == 0 || info.size_min == 0 {
+            return .None
+        }
+        .Some(tunic.disk.max_shrinkable(info.size, info.size_min, tunic.windows.gap_bytes(info)) / tunic.disk.GIB)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+}
+
+/// `text`, or `max` when it is a whole number above it (however long).
+pub fn clamp_gb(text: str, max: Option<u64>) -> str {
+    let .Some(limit) = max else { return text.clone() }
+    let digits = text.trim()
+    if digits.is_empty() {
+        return text.clone()
+    }
+    for c in digits.chars() {
+        if c < '0' || c > '9' {
+            return text.clone()
+        }
+    }
+    // All digits, so .None means too big for a u64.
+    if tunic.checks.parse_gb(digits) is .Some(gb) {
+        if gb <= limit {
+            return text.clone()
+        }
+    }
+    "$limit"
+}
+
+/// Set the dual-boot size, lowered to the maximum if it is too big.
+pub fn set_linux_gb(mut s: GuiState, text: str) {
+    s.linux_gb = clamp_gb(text, s.max_gb)
+    if s.linux_gb != text {
+        s.status = "Linux size set to the maximum that fits: ${s.linux_gb} GB"
+    }
 }
 
 /// What is wrong with the dual-boot size, or "". Blank means the
@@ -288,6 +337,27 @@ pub fn draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                 v.text("status", s.status.clone(), ui.StyleId.none())
             }
         }
+    }
+}
+
+test "clamp_gb lowers only whole numbers above the maximum" {
+    assert clamp_gb("500", .Some(111)) == "111"
+    assert clamp_gb("99999999999999999999999999", .Some(111)) == "111"
+    assert clamp_gb("111", .Some(111)) == "111"
+    assert clamp_gb("50", .Some(111)) == "50"
+    assert clamp_gb("", .Some(111)) == ""
+    assert clamp_gb("5x", .Some(111)) == "5x"
+    assert clamp_gb("500", .None) == "500"
+}
+
+test "an oversized Linux size becomes the measured maximum" {
+    provide { std.sys.Env.Test, tunic.tool.Tool.Fake } {
+        let s = GuiState { max_gb: measure_max_gb() }
+        set_linux_gb(mut s, "9999")
+        let .Some(limit) = s.max_gb else { assert false; return }
+        assert s.linux_gb == "$limit"
+        assert s.status.contains("maximum")
+        assert tunic.checks.size_error(limit, 20, limit) == ""
     }
 }
 

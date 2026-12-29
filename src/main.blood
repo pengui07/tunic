@@ -224,6 +224,17 @@ pub fn find_slice(dev: str, want_mib: u64) -> Option<disk.Gap> needs { tunic.too
     .Some(disk.staging_slice(gap, want_mib))
 }
 
+/// Say so when more than one partition is labelled TUNIC_BOOT: the
+/// first one found may be on a disk the user does not mean.
+fn too_many_boot_parts(who: str, blkid_text: str) -> bool needs { std.sys.Stdio } {
+    let found = linux.blkid_devices(blkid_text)
+    if found.len() < 2 { return false }
+    let names = found[0].clone()
+    for dev in found[1..] { names.push(", $dev") }
+    std.sys.Stdio.eprintln("tunic $who: more than one TUNIC_BOOT partition ($names); unplug the disk you don't mean, or relabel its partition. Nothing was changed\n")
+    true
+}
+
 /// Print the stage plan without touching any disk. Returns false
 /// when target resolution already fails (no gap / no TUNIC_BOOT).
 pub fn run_stage_dry(opts: StageOpts, want_mib: u64, label: str, iso_size: u64) -> bool needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
@@ -254,7 +265,10 @@ pub fn run_stage_dry(opts: StageOpts, want_mib: u64, label: str, iso_size: u64) 
     } else if !opts.partition.is_empty() {
         target = opts.partition.clone()
     } else {
-        let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] })?
+        let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-t", "LABEL=TUNIC_BOOT", "-o", "device"] })?
+        if too_many_boot_parts("stage", blkid.stdout) {
+            return false
+        }
         if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
             target = dev
         } else {
@@ -366,7 +380,10 @@ pub fn stage_live(opts: StageOpts, want_mib: u64, label: str, iso_size: u64) -> 
             }
             target = "<created-partition>"
         } else {
-            let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] })?
+            let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-t", "LABEL=TUNIC_BOOT", "-o", "device"] })?
+            if too_many_boot_parts("stage", blkid.stdout) {
+                return 1
+            }
             if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
                 target = dev
             } else {
@@ -686,7 +703,10 @@ pub fn marker_ok(dev: str, tmp: str) -> bool needs { tunic.tool.Tool, std.sys.Fs
 
 pub fn run_cleanup_dry(opts: CleanupOpts) -> bool needs { tunic.tool.Tool, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
     std.sys.Stdio.write_out("dry run: cleanup\n")?
-    let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] }) ?? empty_output()
+    let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-t", "LABEL=TUNIC_BOOT", "-o", "device"] }) ?? empty_output()
+    if too_many_boot_parts("cleanup", blkid.stdout) {
+        return false
+    }
     let target = ""
     if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
         target = dev
@@ -744,7 +764,10 @@ pub fn cleanup_live(opts: CleanupOpts) -> u8 needs { tunic.tool.Tool, std.sys.Fs
                 return 1
             }
         }
-        let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-L", "TUNIC_BOOT"] })?
+        let blkid = tunic.tool.capture_status(Planned { program: "blkid", args: ["-t", "LABEL=TUNIC_BOOT", "-o", "device"] })?
+        if too_many_boot_parts("cleanup", blkid.stdout) {
+            return 1
+        }
         let target = ""
         if linux.blkid_device_of(blkid.stdout) is .Some(dev) {
             target = dev
@@ -1156,6 +1179,12 @@ pub fn install_casper_live(opts: InstallOpts, pre: Preflight, iso_size: u64, let
             std.sys.Stdio.eprintln("$cred_err\n")
             return 2
         }
+        // Checked before anything is changed: the installer finds the disk by it.
+        let guid_text = tunic.tool.capture(windows.power_shell("(Get-Partition -DriveLetter ${letter} -ErrorAction Stop).Guid"))?
+        let .Some(partuuid) = windows.parse_partuuid(guid_text) else {
+            std.sys.Stdio.eprintln("tunic install: could not identify the Windows partition\n")
+            return 1
+        }
         let staging_gb = (disk.staging_bytes(iso_size) + disk.GIB - 1) / disk.GIB
         let linux_gb = if opts.linux_gb_given { opts.linux_gb } else { checks.min_linux_gb("casper", true, staging_gb) }
         let linux_bytes = linux_gb * disk.GIB
@@ -1222,7 +1251,7 @@ pub fn install_casper_live(opts: InstallOpts, pre: Preflight, iso_size: u64, let
         let country = tunic.tool.capture(windows.power_shell("(New-Object System.Globalization.RegionInfo (Get-Culture).Name).TwoLetterISORegionName.toLower()"))?.trim().clone()
         let hostname = if opts.hostname.is_empty() { env_or("COMPUTERNAME", "tunic").lower() } else { opts.hostname.clone() }
         let fullname = if opts.fullname.is_empty() { username.clone() } else { opts.fullname.clone() }
-        let values = templates.preseed_values(opts.mode, "/dev/${templates.linux_disk_name(pre.info.is_nvme, pre.info.number)}", locale, language, country, "Etc/UTC", fullname, username, opts.password, hostname)
+        let values = templates.preseed_values(opts.mode, partuuid, locale, language, country, "Etc/UTC", fullname, username, opts.password, hostname)
         let preseed_tpl = std.sys.Fs.read_text("files\\preseed.cfg")?
         std.sys.write_text("${state}\\preseed.cfg", templates.expand(preseed_tpl, values))?
         let old_loader = if std.sys.Fs.exists("${state}\\bcd.id")? {
@@ -1336,6 +1365,12 @@ pub fn install_live(opts: InstallOpts, iso_size: u64, letter: str) -> u8 needs {
             dismount_iso(opts.iso)
             return 1
         }
+        // Checked before anything is changed. The Fedora installer also needs TUNIC_BOOT to be the only one.
+        let .Some(stale) = windows.boot_parts_on(tunic.tool.capture(windows.power_shell(windows.boot_parts_script()))?, pre.info.number) else {
+            std.sys.Stdio.eprintln("tunic install: another disk has a TUNIC_BOOT partition; unplug that disk or remove the partition, then try again. Nothing was changed\n")
+            dismount_iso(opts.iso)
+            return 1
+        }
         tunic.tool.exec_planned(Planned { program: "powercfg", args: ["/h", "off"] }, false)?
         tunic.tool.exec_planned(Planned { program: "reg.exe", args: ["ADD", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", "/V", "HiberbootEnabled", "/T", "REG_DWORD", "/D", "0", "/F"] }, false)?
         let _ = tunic.tool.capture_status(Planned { program: "defrag.exe", args: ["${letter}:", "/X"] }) ?? empty_output()
@@ -1358,17 +1393,11 @@ pub fn install_live(opts: InstallOpts, iso_size: u64, letter: str) -> u8 needs {
             cur_size = new_size
             gap_now = linux_bytes
         }
-        let stale = tunic.tool.capture(windows.power_shell("Get-Volume -FileSystemLabel TUNIC_BOOT -ErrorAction SilentlyContinue | Get-Partition -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PartitionNumber"))?
-        let removed_stale = false
-        for line in stale.lines() {
-            let n = checks.parse_gb(line) ?? 0
-            if n > 0 {
-                let script = "Remove-Partition -DiskNumber ${pre.info.number} -PartitionNumber $n -Confirm:${windows.ps_false()}"
-                tunic.tool.exec_planned(windows.power_shell(script), false)?
-                removed_stale = true
-            }
+        for n in stale {
+            let script = "Remove-Partition -DiskNumber ${pre.info.number} -PartitionNumber $n -Confirm:${windows.ps_false()}"
+            tunic.tool.exec_planned(windows.power_shell(script), false)?
         }
-        if removed_stale {
+        if !stale.is_empty() {
             let fresh = windows.parse_disk_info(tunic.tool.capture(windows.power_shell(windows.disk_info_script(letter)))?)
             pre.info = fresh
             gap_now = windows.gap_bytes(pre.info)
@@ -1401,7 +1430,8 @@ pub fn install_live(opts: InstallOpts, iso_size: u64, letter: str) -> u8 needs {
             values.insert("UTC_FLAG", if opts.mode != "dual" { "--utc" } else { "" })
             values.insert("HOSTNAME", hostname)
             values.insert("USER_LINES", templates.kickstart_user_lines(fullname, username, opts.password))
-            values.insert("PARTITION_CMDS", templates.kickstart_partition_cmds(opts.mode, templates.linux_disk_name(pre.info.is_nvme, pre.info.number)))
+            values.insert("PARTITION_CMDS", templates.kickstart_partition_cmds(opts.mode))
+            values.insert("PRE_SCRIPT", templates.kickstart_pre_script(opts.mode))
             let tpl = std.sys.Fs.read_text("files\\ks.cfg")?
             std.sys.write_text("${stage_letter}:\\ks.cfg", templates.expand(tpl, values))?
         }
@@ -1442,7 +1472,7 @@ pub fn install_live(opts: InstallOpts, iso_size: u64, letter: str) -> u8 needs {
             return 1
         }
         let grub_tpl = std.sys.Fs.read_text("files\\grub.fedora.cfg")?
-        let grub = templates.expand(grub_tpl, templates.fedora_grub_values(family, opts.mode == "full", pre.ram_bytes >= 5905580032, result.probe.has_repo, result.probe.linux_cmd, result.probe.initrd_cmd, result.probe.kernel_path, result.probe.initrd_path))
+        let grub = templates.expand(grub_tpl, templates.fedora_grub_values(family, opts.mode, pre.ram_bytes >= 5905580032, result.probe.has_repo, result.probe.linux_cmd, result.probe.initrd_cmd, result.probe.kernel_path, result.probe.initrd_path))
         std.sys.write_text("${esp_letter}:\\EFI\\tunic\\grub.cfg", grub)?
         let esp_boot_cfg = "${esp_letter}:\\EFI\\BOOT\\grub.cfg"
         let esp_bak = "${esp_letter}:\\EFI\\BOOT\\grub.tunic.bak"
@@ -1604,7 +1634,7 @@ pub fn run_uninstall(args: Vec<str>) -> u8 needs { tunic.tool.Tool, std.sys.Fs, 
             }
             tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/s"] }, true)?
             std.sys.Stdio.write_out("+ delete ESP EFI\\tunic; restore EFI\\BOOT\\grub.tunic.bak or delete Tunic grub.cfg; delete ESP boot\n")?
-            std.sys.Stdio.write_out("+ remove TUNIC_BOOT partitions\n")?
+            std.sys.Stdio.write_out("+ remove TUNIC_BOOT partitions on the Windows disk\n")?
             std.sys.Stdio.write_out("+ delete ${state}\n")?
             tunic.tool.exec_planned(Planned { program: "mountvol", args: ["Z:", "/d"] }, true)?
             std.sys.Stdio.write_out("dry run: no changes made\n")?
@@ -1650,17 +1680,20 @@ pub fn run_uninstall(args: Vec<str>) -> u8 needs { tunic.tool.Tool, std.sys.Fs, 
             }
             let _ = tunic.tool.capture_status(Planned { program: "mountvol", args: ["${esp_letter}:", "/d"] }) ?? empty_output()
             esp_letter = ""
-            let listing = tunic.tool.capture(windows.power_shell("(Get-Volume -FileSystemLabel TUNIC_BOOT -ErrorAction SilentlyContinue | Get-Partition -ErrorAction SilentlyContinue | Select-Object DiskNumber, PartitionNumber | ConvertTo-Csv -NoTypeInformation) -join \"`n\""))?
-            for line in listing.lines() {
-                let fields = line.split(",")
-                if fields.len() >= 2 {
-                    let disk_n = checks.parse_gb(fields[0].trim()) ?? 0
-                    let part_n = checks.parse_gb(fields[1].trim()) ?? 0
-                    if part_n > 0 {
-                        let script = "Remove-Partition -DiskNumber ${disk_n} -PartitionNumber ${part_n} -Confirm:${windows.ps_false()}"
+            // Tunic makes TUNIC_BOOT on the Windows disk only; one on another disk is not from this install.
+            let on = checks.parse_gb(tunic.tool.capture(windows.power_shell("(Get-Partition -DriveLetter ${win_letter()} -ErrorAction Stop).DiskNumber"))?)
+            let found = windows.parse_boot_parts(tunic.tool.capture(windows.power_shell(windows.boot_parts_script()))?)
+            if on is .Some(win_disk) && found is .Some(parts) {
+                for p in parts {
+                    if p.disk == win_disk {
+                        let script = "Remove-Partition -DiskNumber ${p.disk} -PartitionNumber ${p.part} -Confirm:${windows.ps_false()}"
                         tunic.tool.exec_planned(windows.power_shell(script), false)?
+                    } else {
+                        std.sys.Stdio.write_out("left alone: TUNIC_BOOT on disk ${p.disk}, partition ${p.part}; it is not on the Windows disk\n")?
                     }
                 }
+            } else {
+                std.sys.Stdio.write_out("left alone: could not tell which partitions are TUNIC_BOOT; remove it in Disk Management\n")?
             }
             if std.sys.Fs.exists(state)? {
                 std.sys.Fs.remove_tree(state)?
@@ -1787,7 +1820,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, tunic.tool.T
                             gui.GuiMsg.ModeFull => { s.mode = 1; s.armed = false; s.status = "" }
                             gui.GuiMsg.ModeCustom => { s.mode = 2; s.armed = false; s.status = "" }
                             gui.GuiMsg.IsoChanged(v) => { s.iso = v; s.armed = false; s.status = "" }
-                            gui.GuiMsg.GbChanged(v) => { s.linux_gb = v; s.armed = false; s.status = "" }
+                            gui.GuiMsg.GbChanged(v) => {
+                                s.armed = false
+                                s.status = ""
+                                gui.set_linux_gb(mut s, v)
+                                // Measuring blocks the window for a moment, so do it once, when needed.
+                                if !s.gb_measured {
+                                    s.gb_measured = true
+                                    cmds.after(std.time.millis(300), gui.GuiMsg.MeasureMax)
+                                }
+                            }
+                            gui.GuiMsg.MeasureMax => {
+                                s.max_gb = gui.measure_max_gb()
+                                gui.set_linux_gb(mut s, s.linux_gb.clone())
+                            }
                             gui.GuiMsg.ToggleAgree => s.agree = !s.agree
                             gui.GuiMsg.QuitClicked => cmds.quit()
                             gui.GuiMsg.FindClicked => {
@@ -1934,6 +1980,14 @@ test "uninstall dry run prints the recorded guid deletion" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("bcdedit /delete {11111111-2222-3333-4444-555555555555} /cleanup /f")
         assert out.ends_with("dry run: no changes made\n")
+    }
+}
+
+test "a TUNIC_BOOT label on two disks is refused" {
+    provide { std.sys.Stdio.Capture } {
+        assert too_many_boot_parts("stage", "/dev/sda4\n/dev/sdb3\n")
+        assert !too_many_boot_parts("stage", "/dev/sda4\n")
+        assert !too_many_boot_parts("stage", "")
     }
 }
 

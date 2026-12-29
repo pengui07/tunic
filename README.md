@@ -11,6 +11,11 @@ or BIOS changes.
 
 Needs a 64-bit UEFI/GPT machine.
 
+After a restart, Fedora's network and server images install by themselves 5 seconds after the boot
+menu appears, unless you chose custom. **With "erase the disk", that is when Windows is erased.**
+Ubuntu and Mint are only automatic if their image has the older `ubiquity` installer. Linux Mint 27
+doesn't: it starts as usual, and you choose the disk in its own installer.
+
 From Linux, choose where `tunic stage` puts the installer:
 
 | Option | Use it when |

@@ -69,6 +69,15 @@ pub fn blkid_device_of(text: str) -> Option<str> {
     if device.is_empty() { .None } else { .Some(device) }
 }
 
+/// The devices in `blkid -t LABEL=TUNIC_BOOT -o device` output, one a line.
+pub fn blkid_devices(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if blkid_device_of(line) is .Some(dev) { out.push(dev) }
+    }
+    out
+}
+
 /// Names of GPT disks from `lsblk -dno NAME,TYPE,PTTYPE` output
 /// (whitespace-separated NAME TYPE PTTYPE, one disk per line).
 pub fn gpt_disks(lsblk_text: str) -> Vec<str> {
@@ -130,6 +139,11 @@ test "tunic_swap_numbers picks the Tunic Swap entries" {
     let nums = tunic_swap_numbers(entries)
     assert nums.len() == 1
     assert nums[0] == "0002"
+}
+
+test "blkid_devices lists every match" {
+    assert blkid_devices("/dev/sda4\n/dev/sdb3\n") == ["/dev/sda4", "/dev/sdb3"]
+    assert blkid_devices("\n").is_empty()
 }
 
 test "new_path_line finds the line added after mkpart" {

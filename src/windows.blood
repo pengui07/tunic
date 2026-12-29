@@ -86,6 +86,44 @@ pub fn parse_disk_info(text: str) -> DiskInfo {
     info
 }
 
+/// PowerShell that prints "disk partition" for each TUNIC_BOOT partition.
+/// Filtering here, not with -FileSystemLabel, keeps "none found" from
+/// counting as a failed command.
+pub fn boot_parts_script() -> str {
+    "Get-Volume -ErrorAction Stop | Where-Object { __U__.FileSystemLabel -eq 'TUNIC_BOOT' } | Get-Partition -ErrorAction Stop | ForEach-Object { '{0} {1}' -f __U__.DiskNumber, __U__.PartitionNumber }".replace("__U__", ps_var("_"))
+}
+
+/// One TUNIC_BOOT partition, by Windows disk and partition number.
+pub struct BootPart {
+    disk: u64,
+    part: u64,
+}
+
+/// `boot_parts_script` output, or .None when a line can't be read:
+/// a partition number alone could name the wrong partition.
+pub fn parse_boot_parts(text: str) -> Option<Vec<BootPart>> {
+    let parts: Vec<BootPart> = []
+    for line in text.lines() {
+        let row = line.trim()
+        if row.is_empty() { continue }
+        let fields = row.split(" ")
+        if fields.len() != 2 { return .None }
+        let .Some(on) = tunic.checks.parse_gb(fields[0]) else { return .None }
+        let .Some(part) = tunic.checks.parse_gb(fields[1]) else { return .None }
+        if part == 0 { return .None }
+        parts.push(BootPart { disk: on, part })
+    }
+    .Some(parts)
+}
+
+/// The partition numbers when every TUNIC_BOOT partition is on `disk`,
+/// else .None.
+pub fn boot_parts_on(text: str, disk: u64) -> Option<Vec<u64>> {
+    let .Some(all) = parse_boot_parts(text) else { return .None }
+    for p in all { if p.disk != disk { return .None } }
+    .Some([p.part for p in all])
+}
+
 pub fn checks_value(text: str) -> u64 {
     tunic.checks.parse_gb(text) ?? 0
 }
@@ -137,6 +175,16 @@ pub fn guid_body_ok(token: str) -> bool {
     token.len() > 10
 }
 
+/// The Linux PARTUUID in `(Get-Partition).Guid` output, or .None.
+pub fn parse_partuuid(text: str) -> Option<str> {
+    if parse_guid(text) is .Some(guid) {
+        if guid.len() == 38 {
+            return .Some(guid[1..37].lower())
+        }
+    }
+    .None
+}
+
 /// Convert a Windows path to the GRUB form (tunic.ps1 getGrubPath,
 /// lines 504-506): strip the drive prefix, backslashes to slashes.
 pub fn grub_path(windows_path: str) -> str {
@@ -163,6 +211,30 @@ test "parse_guid finds the loader GUID in bcdedit copy output" {
     assert parse_guid(text) == .Some("{a1b2c3d4-1111-2222-3333-444455556666}")
     assert parse_guid("no guid here") == .None
     assert parse_guid("{not a guid}") == .None
+}
+
+test "parse_partuuid gives the lowercase Linux form" {
+    assert parse_partuuid("{A1B2C3D4-1111-2222-3333-444455556666}\r\n") == .Some("a1b2c3d4-1111-2222-3333-444455556666")
+    assert parse_partuuid("") == .None
+    assert parse_partuuid("{a1b2c3d4-1111}") == .None
+}
+
+test "old boot partitions are only taken from the Windows disk" {
+    assert (boot_parts_on("0 3\r\n0 5\r\n", 0) ?? []) == [3, 5]
+    assert (boot_parts_on("", 0) ?? [9]).is_empty()
+    assert boot_parts_on("1 3\r\n", 0) is .None
+    assert boot_parts_on("0 4\r\n1 3\r\n", 0) is .None
+    assert boot_parts_on("\"0\",\"3\"", 0) is .None
+    assert boot_parts_on(" 3", 0) is .None
+}
+
+test "boot partitions keep their disk, and unreadable lines give nothing" {
+    let two = parse_boot_parts("0 4\r\n1 3\r\n") ?? []
+    assert two.len() == 2
+    assert two[0].disk == 0 && two[0].part == 4
+    assert two[1].disk == 1 && two[1].part == 3
+    assert parse_boot_parts("DiskNumber PartitionNumber\r\n0 4\r\n") is .None
+    assert parse_boot_parts("0 0\r\n") is .None
 }
 
 test "ps_quote doubles embedded single quotes" {
